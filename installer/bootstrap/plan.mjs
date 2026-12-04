@@ -112,7 +112,7 @@ export function buildPlan({ target, resolution, discovery, args, dryRun = true }
   dbActions.push({
     id: "db-fresh",
     action: "manual",
-    detail: `Fresh database: migrations init/001..026 are applied by PostgreSQL's docker-entrypoint when the data volume is empty. Operator command: docker compose -f "${path.join(root, "docker-compose.yml")}" --project-directory "${root}" up -d`,
+    detail: `Fresh database: migrations init/001..030 are applied by PostgreSQL's docker-entrypoint when the data volume is empty. Operator command: docker compose -f "${path.join(root, "docker-compose.yml")}" --project-directory "${root}" up -d`,
   });
   dbActions.push({
     id: "db-backup",
@@ -123,7 +123,7 @@ export function buildPlan({ target, resolution, discovery, args, dryRun = true }
     dbActions.push({
       id: "db-additive",
       action: "manual-by-default",
-      detail: `For an existing DB, apply additive migrations one at a time to an ISOLATED database after backup: ${path.join(root, "init", "026-phase28-hardening.sql")} (CREATE INDEX IF NOT EXISTS only). Rollback: DROP INDEX IF EXISTS p28_*. Never restore over production.`,
+      detail: `For an existing DB, apply additive migrations one at a time to an ISOLATED database after backup: ${path.join(root, "init", "030-phaseE-learning-report.sql")} (CREATE TABLE IF NOT EXISTS / CREATE INDEX IF NOT EXISTS only). Rollback: DROP TABLE IF EXISTS for the new tables only. Never restore over production.`,
     });
   }
   if (args["apply-db-migrations"]) {

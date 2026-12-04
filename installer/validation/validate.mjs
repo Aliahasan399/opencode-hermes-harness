@@ -42,9 +42,9 @@ export function validate({ target, engine: engineOverride, config: configOverrid
       : "Cannot check until the engine is present.");
   const initDir = engine.found ? path.resolve(engine.dir, "..", "init") : path.join(root, "init");
   const has001 = isFile(path.join(initDir, "001-init.sql"));
-  const has026 = isFile(path.join(initDir, "026-phase28-hardening.sql"));
+  const has026 = isFile(path.join(initDir, "030-phaseE-learning-report.sql"));
   add("migrations", has001 && has026 ? "pass" : "warn",
-    `Base migration 001: ${has001 ? "present" : "missing"}; latest additive 026: ${has026 ? "present" : "missing"}.`);
+    `Base migration 001: ${has001 ? "present" : "missing"}; latest additive 030: ${has026 ? "present" : "missing"}.`);
 
   const envPath = path.join(root, ".env");
   const examplePath = path.join(root, ".env.example");
