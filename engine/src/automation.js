@@ -257,12 +257,34 @@ export async function runTurnEnd({ session_id, directory, transcript, project_id
     result.error = String(e?.message || e).slice(0, 500);
   }
 
+  // Required stages must succeed for the turn-end to be reported as done. Optional
+  // stage failures remain visible in result.stages but do not fail the turn. The
+  // Phase 21 pipeline is project-scoped and legitimately unavailable for _global.
+  const requiredStages = pid === "_global" ? ["learning"] : ["learning", "learning_pipeline"];
+  const requiredFailures = requiredStages.filter((name) => {
+    const s = result.stages[name];
+    if (!s) return false;
+    if (s.ok === false) {
+      // No input / wrong scope is not a learning failure; it is an optional skip.
+      const reason = String(s.reason || "");
+      if (reason === "empty transcript" || reason === "valid session_id and project_id required") return false;
+      return true;
+    }
+    return s.partial === true;
+  });
+  result.required_failures = requiredFailures;
+  // automation_events.status has a DB check constraint (pending/processing/done/
+  // failed/superseded). A partial run is persisted as `failed` so recovery can
+  // retry it, while result.status preserves the more precise `partial` state.
+  const partial = !failed && requiredFailures.length > 0;
+  const status = (failed || partial) ? "failed" : "done";
+  result.status = partial ? "partial" : status;
   result.duration_ms = Date.now() - started;
-  await finish(session_id, eid, failed ? "failed" : "done", result, error);
+  await finish(session_id, eid, status, result, error);
   // A higher-sequence run saw the complete transcript. Older provisional runs for
   // the same session are marked superseded (kept as history, never deleted), so
   // only the complete result is treated as authoritative.
-  if (!failed && seq !== null) {
+  if (status === "done" && seq !== null) {
     await core.dbQuery(
       `UPDATE automation_events SET status='superseded', superseded=true, updated_at=now()
        WHERE session_id=$1 AND event_id<>$2 AND status='done'
@@ -273,9 +295,10 @@ export async function runTurnEnd({ session_id, directory, transcript, project_id
   await core.dbQuery(
     `INSERT INTO intelligence_audit_events (track,action,resource,detail)
      VALUES ('learning','turn_end_orchestration',$1,$2::jsonb)`,
-    [session_id, JSON.stringify({ project_id: pid, stages: Object.keys(result.stages), failed, duplicate: false, event_id: eid })],
+    [session_id, JSON.stringify({ project_id: pid, stages: Object.keys(result.stages), status,
+      required_failures: requiredFailures, duplicate: false, event_id: eid })],
   );
-  return { ok: !failed, duplicate: false, ...result };
+  return { ok: status === "done", partial, duplicate: false, ...result };
 }
 
 // Startup recovery: reset stale claims, retry pending/failed, and recover sessions whose

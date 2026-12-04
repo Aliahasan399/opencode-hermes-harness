@@ -147,10 +147,11 @@ export async function assessQuality(memory_id) {
   return { ok: true, memory_id, quality_score: Number(avg.toFixed(3)), dimensions: dims.map(([d, s]) => ({ dimension: d, score: Number(s.toFixed(3)) })) };
 }
 
-export async function transitionLifecycle(memory_id, target, { evidence = [], actor = "user", note = "" } = {}) {
+export async function transitionLifecycle(memory_id, target, { evidence = [], actor = "user", note = "", project_id = null } = {}) {
   if (!LIFECYCLE.includes(target)) throw new Error("invalid lifecycle state");
   const m = await core.getMemory(memory_id);
   if (!m) throw new Error("memory not found");
+  if (project_id && m.project_id !== project_id) throw new Error("memory not found in project scope");
   if (target === "VERIFIED") {
     const independent = evidence.filter((e) => e?.source && e.source !== "ai" && e.source !== "agent");
     if (independent.length < 1) throw new Error("VERIFIED requires independent non-AI evidence");
@@ -159,8 +160,14 @@ export async function transitionLifecycle(memory_id, target, { evidence = [], ac
     "UPDATE memory SET lifecycle=$2, verified=CASE WHEN $2='VERIFIED' THEN true ELSE verified END WHERE id=$1 RETURNING lifecycle,verified",
     [memory_id, target],
   );
+  await core.dbQuery(
+    `INSERT INTO memory_lifecycle_event (memory_id, project_id, from_state, to_state, reason, evidence, actor)
+     VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7)`,
+    [memory_id, m.project_id, m.lifecycle || null, target, String(note || "").slice(0, 1000),
+      JSON.stringify(evidence || []), String(actor || "user").slice(0, 120)],
+  );
   await core.dbQuery("INSERT INTO intelligence_audit_events (track,action,resource,detail) VALUES ('memory','lifecycle_transition',$1,$2::jsonb)",
-    [memory_id, JSON.stringify({ from: m.lifecycle, to: target, evidence, actor, note })]);
+    [memory_id, JSON.stringify({ from: m.lifecycle, to: target, evidence, actor, note, project_id: m.project_id })]);
   return { ok: true, ...r.rows[0] };
 }
 

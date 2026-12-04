@@ -45,14 +45,14 @@ function run(args: string[], stdin?: string, timeout = 30000): Promise<string> {
 // Append one line to the durable, append-only transcript (single source of truth in CLI).
 // Returns a structured result so callers can detect a failed write instead of
 // silently losing it. seq is the authoritative durable sequence of the line.
-type AppendResult = { ok: boolean; seq: number };
+type AppendResult = { ok: boolean; seq: number; duplicate?: boolean };
 function durableAppend(sessionId: string, rec: Record<string, unknown>): Promise<AppendResult> {
   return run(["transcript-append"], JSON.stringify({ session_id: sessionId, ...rec }), 8000)
     .then((out) => {
       try {
         const j = JSON.parse(out.trim().split("\n").pop() || "{}");
         if (j.ok !== true) console.error(`[opencode-memory] durable append failed for ${sessionId}: ${out.slice(0, 200)}`);
-        return { ok: j.ok === true, seq: Number(j.seq || 0) };
+        return { ok: j.ok === true, seq: Number(j.seq || 0), duplicate: j.duplicate === true };
       } catch {
         console.error(`[opencode-memory] durable append unreadable for ${sessionId}`);
         return { ok: false, seq: 0 };
@@ -75,12 +75,14 @@ const setupV2 = async (ctx: any) => {
   // Turn-end automation awaits this chain before reading the transcript, so it can
   // never observe a partially persisted session as complete.
   const pendingAppends = new Map<string, Promise<AppendResult[]>>();
+  const pendingCaptures = new Map<string, Promise<void>>();
   const APPEND_WAIT_MS = Math.max(10000, Number(process.env.HARNESS_APPEND_WAIT_MS || 20000));
   const COALESCE_MS = Math.max(1000, Number(process.env.HARNESS_END_COALESCE_MS || 4000));
   const SETTLE_MS = Math.max(1000, Number(process.env.HARNESS_SETTLE_MS || 3000));
   const MAX_SETTLE_CHECKS = Math.max(1, Number(process.env.HARNESS_MAX_SETTLE_CHECKS || 20));
   const settleTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const trackedSessions = new Set<string>();
+  let stopped = false;
 
   // Plugin teardown runs while the OpenCode process is still alive. A synchronous
   // finalizer keeps it alive until the complete transcript has been processed,
@@ -108,6 +110,41 @@ const setupV2 = async (ctx: any) => {
     return next;
   }
 
+  function eventText(value: unknown): string {
+    if (typeof value === "string") return value.slice(0, 8000);
+    if (Array.isArray(value)) return value.filter((p) => p?.type === "text" && typeof p.text === "string")
+      .map((p) => p.text).join("\n").slice(0, 8000);
+    return "";
+  }
+
+  function captureAssistant(id: string, event?: any): Promise<void> {
+    const previous = pendingCaptures.get(id) || Promise.resolve();
+    const next = previous.then(async () => {
+      const messageId = event?.assistantMessageID ?? event?.messageID ?? event?.message?.id ?? event?.step?.messageID;
+      const answer = [event?.text, event?.content, event?.message?.content].map(eventText).find((t) => t.trim());
+      const args = ["assistant-text", "--session", id];
+      if (typeof messageId === "string" && messageId) args.push("--message", messageId);
+      let messages: Array<{ message_id?: string; text: string }> = [];
+      try {
+        const parsed = JSON.parse((await run(args, undefined, 8000)).trim());
+        if (Array.isArray(parsed.messages)) messages = parsed.messages;
+      } catch { /* event text remains usable if the original DB is unavailable */ }
+      if (answer) messages = [{ message_id: messageId || messages.at(-1)?.message_id, text: answer }];
+      for (const message of messages) {
+        if (typeof message.text !== "string" || !message.text.trim()) continue;
+        const results = await trackAppend(id, { role: "ASSISTANT", text: message.text,
+          source_message_id: message.message_id, dedupe_assistant: true, kind: "agent_reasoning", language: "unknown" });
+        const appended = results.at(-1);
+        if (appended?.ok && !appended.duplicate) {
+          transcripts.set(id, [...(transcripts.get(id) || []), `ASSISTANT: ${message.text.slice(0, 800)}`].slice(-40));
+        }
+      }
+    }).catch(() => {});
+    pendingCaptures.set(id, next);
+    void next.then(() => { if (pendingCaptures.get(id) === next) pendingCaptures.delete(id); });
+    return next;
+  }
+
   async function flushAppends(id: string): Promise<AppendResult[]> {
     const pending = pendingAppends.get(id);
     if (!pending) return [];
@@ -127,14 +164,13 @@ const setupV2 = async (ctx: any) => {
     }
   }
 
-  // One turn-end pass. The plugin's in-memory transcript is updated SYNCHRONOUSLY
-  // by the prompt/tool/event hooks, so it is complete at this point even while
-  // durable append children are still in flight. It is passed to the existing
-  // stage pipeline via stdin; the durable file remains the persistence layer and
-  // is still flushed/checked for failed writes. Returns the processed line count.
+  // Recover assistant messages and flush writes before passing the snapshot to the existing pipeline.
   async function runTurnEndFor(id: string, directory: string): Promise<number | null> {
     try {
+      if (stopped) return null;
+      await captureAssistant(id);
       const appends = await flushAppends(id);
+      if (stopped) return null;
       const failedWrites = appends.filter((a) => !a.ok).length;
       if (failedWrites > 0) {
         console.error(`[opencode-memory] ${failedWrites} durable append(s) failed for ${id}; in-memory transcript still processed`);
@@ -150,6 +186,17 @@ const setupV2 = async (ctx: any) => {
       try { parsed = JSON.parse(out.trim().split("\n").pop() || "{}"); } catch { /* keep raw for report */ }
       if (parsed?.ok || parsed?.duplicate) {
         processedSeq.set(id, seq);
+        // Phase E: if the host exposes the documented synthetic-message API,
+        // deliver the concise learning summary immediately. Feature-detect so
+        // older hosts fall back to the next-prompt summary path.
+        try {
+          if (typeof (ctx as any).session?.synthetic === "function" && parsed?.report?.summary?.text) {
+            await (ctx as any).session.synthetic({ sessionID: id, text: parsed.report.summary.text });
+            if (parsed.report.report_id) {
+              await run(["learning-summary-ack", "--project", directory, "--report", String(parsed.report.report_id)]);
+            }
+          }
+        } catch { /* immediate messaging is optional */ }
         return seq;
       }
       console.error(`[opencode-memory] turn-end automation failed for ${id}: ${out.slice(0, 300)}`);
@@ -165,6 +212,7 @@ const setupV2 = async (ctx: any) => {
   // Debounce it so a burst of tool calls produces one turn-end; the settling loop
   // still runs again if more lines arrive afterwards.
   function scheduleTurnEnd(id: string, directory: string) {
+    if (stopped) return;
     const prior = endTimers.get(id);
     if (prior) clearTimeout(prior);
     const timer = setTimeout(async () => {
@@ -181,7 +229,7 @@ const setupV2 = async (ctx: any) => {
   // the complete tool trajectory; earlier provisional runs are superseded by the
   // engine when a higher sequence completes.
   function scheduleSettleCheck(id: string, directory: string, attempts: number) {
-    if (attempts >= MAX_SETTLE_CHECKS) return;
+    if (stopped || attempts >= MAX_SETTLE_CHECKS) return;
     const prior = settleTimers.get(id);
     if (prior) clearTimeout(prior);
     const timer = setTimeout(async () => {
@@ -203,6 +251,19 @@ const setupV2 = async (ctx: any) => {
       const out = await run(["context-package", "--session", id, "--project", directory,
         "--prompt", text.slice(0, 2000), "--budget", budget]);
       if (out.trim()) contexts.set(id, out.trim());
+      // Phase E: make a concise prior-task learning summary eligible for the
+      // next prompt. Acknowledge only after it has been added to the context.
+      try {
+        const sumOut = await run(["learning-summary", "--project", directory]);
+        const sum = JSON.parse(sumOut.trim().split("\n").pop() || "{}");
+        if (sum?.summary) {
+          const prior = contexts.get(id) || "";
+          contexts.set(id, `${prior}\n${sum.summary}`.trim());
+          if (sum.report_id) {
+            await run(["learning-summary-ack", "--project", directory, "--report", String(sum.report_id)]);
+          }
+        }
+      } catch { /* summary is optional; never block the prompt */ }
     });
   } catch {}
 
@@ -267,13 +328,10 @@ const setupV2 = async (ctx: any) => {
         const t: string = ev?.type ?? "";
         const p = ev?.properties ?? ev?.data ?? ev;
         const id: string = p?.sessionID;
-        if (!id) continue;
+        if (stopped || !id || !trackedSessions.has(id)) continue;
         if (t === "session.step.ended") {
-          const answer = p?.text ?? p?.content ?? p?.message?.content;
-          if (answer) {
-            transcripts.set(id, [...(transcripts.get(id) || []), `ASSISTANT: ${String(answer).slice(0, 800)}`].slice(-40));
-            void trackAppend(id, { role: "ASSISTANT", text: String(answer), kind: "agent_reasoning", language: "unknown" });
-          }
+          await captureAssistant(id, p);
+          scheduleTurnEnd(id, directory);
         }
         if (t === "session.idle" || t.startsWith("session.execution.")) {
           // Coalesce rapid signals, then hand off to the bounded settling loop.
@@ -292,16 +350,20 @@ const setupV2 = async (ctx: any) => {
     } catch {}
   })();
 
-  return () => {
+  return async () => {
+    stopped = true;
     for (const timer of endTimers.values()) clearTimeout(timer);
     endTimers.clear();
     for (const timer of settleTimers.values()) clearTimeout(timer);
     settleTimers.clear();
-    // Final boundary: the complete transcript is processed even if the last tool
-    // output landed during teardown. Detached work is deduped by (session, event).
-    for (const id of trackedSessions) spawnFinalizer(id, directory);
-    trackedSessions.clear();
     controller.abort();
+    // Recover the last assistant answer before the existing finalizer reads the durable transcript.
+    for (const id of trackedSessions) {
+      await captureAssistant(id);
+      await flushAppends(id);
+      spawnFinalizer(id, directory);
+    }
+    trackedSessions.clear();
   };
 };
 

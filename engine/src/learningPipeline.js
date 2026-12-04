@@ -18,6 +18,7 @@ const MAX_LINES = 80;
 const MAX_FEEDBACK_EVIDENCE = 20;
 const MAX_RECORD_EVIDENCE = 60;
 const MAX_RETRIES = 100;
+const LEASE_MS = Math.max(1000, Number(process.env.HARNESS_LEARNING_LEASE_MS || 120000));
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const short = (v, n = 200) => String(v ?? "").replace(/\s+/g, " ").trim().slice(0, n);
@@ -75,25 +76,31 @@ export async function recordFeedback({
   const prid = pattern_id != null ? String(pattern_id) : null;
   const sid = session_id != null ? short(session_id, 200) : null;
 
-  const dup = await core.dbQuery(
-    `SELECT id, evidence FROM learning_feedback
-      WHERE project_id=$1 AND verdict=$2 AND explicit_feedback=$3 AND reason=$4
-        AND learning_id IS NOT DISTINCT FROM $5 AND pattern_id IS NOT DISTINCT FROM $6
-        AND session_id IS NOT DISTINCT FROM $7
-      ORDER BY created_at DESC, id DESC LIMIT 5`,
-    [pid, verdict, explicit, cleanReason, lid, prid, sid],
-  );
-  for (const row of dup.rows) {
-    if (stable(row.evidence) === stable(cleanEv)) return { ok: true, id: row.id, duplicate: true };
-  }
-
-  const ins = await core.dbQuery(
-    `INSERT INTO learning_feedback
-       (project_id, learning_id, pattern_id, session_id, verdict, explicit_feedback, reason, evidence, applied)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,false) RETURNING id, applied`,
-    [pid, lid, prid, sid, verdict, explicit, cleanReason, JSON.stringify(cleanEv)],
-  );
-  const row = ins.rows[0];
+  // Serialize the dedup check and insert on a transaction-scoped advisory lock so
+  // concurrent callers cannot both pass the SELECT and insert duplicate rows.
+  const dedupKey = stable([pid, verdict, explicit, cleanReason, lid, prid, sid, cleanEv]);
+  const row = await core.withTx(async (c) => {
+    await c.query("SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", [dedupKey]);
+    const dup = await c.query(
+      `SELECT id, evidence FROM learning_feedback
+        WHERE project_id=$1 AND verdict=$2 AND explicit_feedback=$3 AND reason=$4
+          AND learning_id IS NOT DISTINCT FROM $5 AND pattern_id IS NOT DISTINCT FROM $6
+          AND session_id IS NOT DISTINCT FROM $7
+        ORDER BY created_at DESC, id DESC LIMIT 5`,
+      [pid, verdict, explicit, cleanReason, lid, prid, sid],
+    );
+    for (const r of dup.rows) {
+      if (stable(r.evidence) === stable(cleanEv)) return { ...r, duplicate: true };
+    }
+    const ins = await c.query(
+      `INSERT INTO learning_feedback
+         (project_id, learning_id, pattern_id, session_id, verdict, explicit_feedback, reason, evidence, applied)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8::jsonb,false) RETURNING id, applied`,
+      [pid, lid, prid, sid, verdict, explicit, cleanReason, JSON.stringify(cleanEv)],
+    );
+    return ins.rows[0];
+  });
+  if (row.duplicate) return { ok: true, id: row.id, duplicate: true };
   try {
     await core.audit("learning.feedback_recorded", pid, {
       feedback_id: row.id, verdict, explicit_feedback: explicit,
@@ -244,13 +251,27 @@ export async function runLearningPipeline({
   const degraded = [];
   const result = { extracted: 0, recorded: 0, patterns: 0, degraded, analyzed_lines: analyzedLines };
 
+  const owner = crypto.randomUUID();
+  const leaseJson = JSON.stringify({ _lease: { owner, until: new Date(Date.now() + LEASE_MS).toISOString() } });
   let runId;
   try {
+    // Claim with an owner token and lease. A stale processing row is reclaimable;
+    // an active lease is never overwritten. The owner token is stored in result
+    // under _lease and is required to finalize, so a stale worker cannot complete
+    // a newer owner's run.
     const claimed = await core.dbQuery(
       `INSERT INTO learning_pipeline_run (project_id, session_id, transcript_sequence, status, result, attempts)
-       VALUES ($1,$2,$3,'processing','{}'::jsonb,1)
-       ON CONFLICT (session_id, transcript_sequence) DO NOTHING RETURNING id`,
-      [pid, sid, seq],
+       VALUES ($1,$2,$3,'processing',$4::jsonb,1)
+       ON CONFLICT (session_id, transcript_sequence) DO UPDATE SET
+         status='processing',
+         result=jsonb_set(coalesce(learning_pipeline_run.result,'{}'::jsonb),'{_lease}',$4::jsonb->'_lease'),
+         attempts=learning_pipeline_run.attempts+1,
+         updated_at=now()
+       WHERE learning_pipeline_run.status IN ('pending','failed','partial')
+          OR (learning_pipeline_run.status='processing'
+              AND learning_pipeline_run.updated_at < now() - ($5::bigint || ' milliseconds')::interval)
+       RETURNING id`,
+      [pid, sid, seq, leaseJson, LEASE_MS],
     );
     if (claimed.rowCount) {
       runId = claimed.rows[0].id;
@@ -259,19 +280,13 @@ export async function runLearningPipeline({
         "SELECT id,status,result FROM learning_pipeline_run WHERE session_id=$1 AND transcript_sequence=$2",
         [sid, seq],
       )).rows[0];
-      if (!prior || prior.status === "done") {
-        return { ok: true, duplicate: true, run_id: prior?.id, result: prior?.result || result, status: "done" };
+      if (!prior) return { ok: false, reason: "claim_failed", result };
+      if (prior.status === "done") {
+        return { ok: true, duplicate: true, run_id: prior.id, result: prior.result || result, status: "done" };
       }
-      // Reclaim failed / stale processing rows in place: attempts and history are preserved.
-      const re = await core.dbQuery(
-        `UPDATE learning_pipeline_run SET status='processing', attempts=attempts+1, updated_at=now()
-          WHERE id=$1 AND status IN ('pending','failed','processing') RETURNING id`,
-        [prior.id],
-      );
-      if (!re.rowCount) {
-        return { ok: true, duplicate: true, run_id: prior.id, result: prior.result || result, status: prior.status };
-      }
-      runId = prior.id;
+      // A live lease is owned by another worker; do not touch its work.
+      return { ok: false, duplicate: true, reason: "lease_held", run_id: prior.id,
+        status: prior.status, result: prior.result || result };
     }
 
     const [exp, intel] = await Promise.all([
@@ -282,6 +297,7 @@ export async function runLearningPipeline({
     if (!intel) degraded.push("learningIntelligence: unavailable");
 
     const analyzeOutcome = intel && typeof intel.analyzeOutcome === "function" ? intel.analyzeOutcome : null;
+    const requiredFailures = [];
 
     let experiences = [];
     if (exp && typeof exp.extractExperiences === "function") {
@@ -289,7 +305,12 @@ export async function runLearningPipeline({
         const x = await exp.extractExperiences({ session_id: sid, project_id: pid, lines: safeLines, understanding: null });
         if (Array.isArray(x?.degraded)) for (const d of x.degraded.slice(0, 10)) degraded.push(short(d, 160));
         experiences = Array.isArray(x?.experiences) ? x.experiences.slice(0, 12) : [];
-      } catch (e) { degraded.push(`extractExperiences: ${errText(e)}`); }
+      } catch (e) {
+        degraded.push(`extractExperiences: ${errText(e)}`);
+        requiredFailures.push("extractExperiences");
+      }
+    } else if (exp && typeof exp.extractExperiences !== "function") {
+      requiredFailures.push("extractExperiences");
     }
     result.extracted = experiences.length;
 
@@ -297,15 +318,26 @@ export async function runLearningPipeline({
     if (exp && typeof exp.recordLearningExperience === "function") {
       for (const ex of experiences) {
         try {
-          // Analyze the outcome first; a missing/broken analyzer degrades once, not per item.
+          // Consume the authoritative outcome analysis. Verification is only
+          // preserved when BOTH the strict marker-based analyzer and the
+          // heuristic extraction agree on `verified`; otherwise the record stays
+          // unverified (or keeps a non-verified state such as contradicted).
+          const baseVerification = String(ex.verification || "observed").toLowerCase();
+          let verification = baseVerification;
           if (analyzeOutcome) {
-            analyzeOutcome({ experience: ex, evidence: Array.isArray(ex.evidence) ? ex.evidence : [] });
+            const ao = analyzeOutcome({ experience: ex, evidence: Array.isArray(ex.evidence) ? ex.evidence : [] });
             outcomes += 1;
+            const strictVerified = ao && ao.ok === true && ao.verified === true;
+            if (strictVerified && baseVerification === "verified") verification = "verified";
+            else if (baseVerification === "verified") verification = "observed";
+            if (!ao || ao.ok !== true) degraded.push(`analyzeOutcome: ${short(ao?.reason || "malformed", 160)}`);
+          } else {
+            if (baseVerification === "verified") verification = "observed";
           }
           const r = await exp.recordLearningExperience({
             project_id: pid, session_id: sid,
             signature: ex.signature, category: ex.category, problem: ex.problem,
-            approach: ex.approach, outcome: ex.outcome, verification: ex.verification,
+            approach: ex.approach, outcome: ex.outcome, verification,
             confidence: ex.confidence_hint, evidence: ex.evidence || [],
             reusability: ex.reusability || "project",
           });
@@ -313,8 +345,10 @@ export async function runLearningPipeline({
           else if (result.recorded === 0 && degraded.length < 12) degraded.push("recordLearningExperience: refused");
         } catch (e) { degraded.push(`recordLearningExperience: ${errText(e)}`); }
       }
+      if (experiences.length && result.recorded === 0) requiredFailures.push("recordLearningExperience");
     } else if (experiences.length) {
       degraded.push("recordLearningExperience: unavailable");
+      requiredFailures.push("recordLearningExperience");
     }
 
     if (intel && typeof intel.detectPatterns === "function") {
@@ -324,25 +358,32 @@ export async function runLearningPipeline({
       } catch (e) { degraded.push(`detectPatterns: ${errText(e)}`); }
     }
 
-    await core.dbQuery(
-      `UPDATE learning_pipeline_run SET status='done', result=$2::jsonb, error=NULL, updated_at=now()
-        WHERE id=$1`,
-      [runId, JSON.stringify(result)],
+    result.outcomes = outcomes;
+    result.required_failures = requiredFailures;
+    const finalStatus = requiredFailures.length ? "partial" : "done";
+    const fin = await core.dbQuery(
+      `UPDATE learning_pipeline_run SET status=$2, result=$3::jsonb, error=NULL, updated_at=now()
+        WHERE id=$1 AND (result->'_lease'->>'owner') = $4`,
+      [runId, finalStatus, JSON.stringify(result), owner],
     );
+    if (!fin.rowCount) {
+      return { ok: false, reason: "lease_lost", run_id: runId, result };
+    }
     try {
       await core.audit("learning.pipeline", sid, {
         project_id: pid, transcript_sequence: seq, analyzed_lines: analyzedLines,
         extracted: result.extracted, recorded: result.recorded, patterns: result.patterns,
-        degraded_count: degraded.length,
+        degraded_count: degraded.length, required_failures: requiredFailures,
       });
     } catch { /* best effort */ }
-    return { ok: true, run_id: runId, result };
+    return { ok: finalStatus === "done", partial: finalStatus === "partial", run_id: runId, result };
   } catch (e) {
     const error = errText(e);
     try {
       await core.dbQuery(
-        `UPDATE learning_pipeline_run SET status='failed', error=$2, updated_at=now() WHERE id=$1`,
-        [runId, error],
+        `UPDATE learning_pipeline_run SET status='failed', error=$2, updated_at=now()
+          WHERE id=$1 AND (result->'_lease'->>'owner') = $3`,
+        [runId, error, owner],
       );
     } catch { /* best effort */ }
     try { await core.audit("learning.pipeline_failed", sid, { project_id: pid, transcript_sequence: seq, error }); }
@@ -377,7 +418,7 @@ export async function retryLearningPipeline({ limit = 20, project_id, session_id
   const rows = (await core.dbQuery(
     `SELECT id, project_id, session_id, transcript_sequence, attempts
        FROM learning_pipeline_run
-      WHERE status IN ('pending','failed')
+      WHERE status IN ('pending','failed','partial')
         AND ($1::text IS NULL OR project_id=$1)
         AND ($2::text IS NULL OR session_id=$2)
       ORDER BY created_at, id LIMIT $3`,

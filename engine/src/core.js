@@ -28,7 +28,7 @@ export const config = {
     database: process.env.MEMORY_DB_NAME || env.MEMORY_DB_NAME || "opencode_memory",
   },
   embed: {
-    url: process.env.MEMORY_EMBED_URL || "http://127.0.0.1:11434",
+    url: process.env.MEMORY_EMBED_URL || env.MEMORY_EMBED_URL || "http://127.0.0.1:11434",
     model: process.env.MEMORY_EMBED_MODEL || env.MEMORY_EMBED_MODEL || "nomic-embed-text",
     dims: Number(process.env.MEMORY_EMBED_DIMS || env.MEMORY_EMBED_DIMS || 768),
   },
@@ -38,6 +38,30 @@ export const config = {
   },
 };
 
+// --- Database identity guard ----------------------------------------------
+// HARNESS_EXPECT_DB pins the expected current_database(). Test mode is entered
+// when either the resolved db name or the expectation names the test DB, and
+// then BOTH must name the test DB. Missing/mismatched identity fails closed.
+const TEST_DB = "opencode_memory_test";
+const resolvedDbName = process.env.MEMORY_DB_NAME || env.MEMORY_DB_NAME || "opencode_memory";
+const expectedDb = process.env.HARNESS_EXPECT_DB || env.HARNESS_EXPECT_DB || null;
+const testMode = resolvedDbName === TEST_DB || expectedDb === TEST_DB;
+let identityVerified = false;
+
+async function assertDatabaseIdentity(client) {
+  if (!testMode && !expectedDb) return; // backward compatible when unrestricted
+  if (testMode && (resolvedDbName !== TEST_DB || expectedDb !== TEST_DB)) {
+    throw new Error("refused: test mode requires MEMORY_DB_NAME=opencode_memory_test and HARNESS_EXPECT_DB=opencode_memory_test");
+  }
+  if (identityVerified) return;
+  const r = await client.query("SELECT current_database() AS db");
+  const actual = r.rows[0]?.db;
+  if (!actual || actual !== expectedDb) {
+    throw new Error(`refused: database identity mismatch (expected ${expectedDb}, got ${actual || "unknown"})`);
+  }
+  identityVerified = true;
+}
+
 // --- Secret redaction -----------------------------------------------------
 const REDACTORS = [
   { re: /(sk-[A-Za-z0-9_\-]{16,})/g, tag: "[REDACTED_API_KEY]" },
@@ -45,6 +69,13 @@ const REDACTORS = [
   { re: /\b(AKIA|ASIA)[A-Z0-9]{16}/g, tag: "[REDACTED_AWS_KEY]" },
   { re: /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----/g, tag: "[REDACTED_PRIVATE_KEY]" },
   { re: /\b(password|passwd|secret|token|api[_-]?key)\s*[:=]\s*["']?([^\s"',;]{6,})/gi, tag: "$1=[REDACTED]" },
+  // Credential-bearing environment-variable and JSON assignments. The field name
+  // is preserved; only the value is replaced. Requires a 6+ char value to avoid
+  // destroying short, non-secret identifiers.
+  { re: /\b([A-Z0-9_]*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY)(?![A-Z])[A-Z0-9_]*)\s*[:=]\s*["']?([^\s"',;]{6,})/gi, tag: "$1=[REDACTED]" },
+  { re: /"(password|passwd|secret|token|api[_-]?key|access[_-]?token|client[_-]?secret|db[_-]?password|access[_-]?key|secret[_-]?key)"\s*:\s*"([^"]{4,})"/gi, tag: '"$1":"[REDACTED]"' },
+  { re: /\b(authorization\s*[:=]\s*)(?:bearer|basic)\s+[A-Za-z0-9._\-]{8,}/gi, tag: "$1[REDACTED_AUTH]" },
+  { re: /\bBearer\s+[A-Za-z0-9._\-]{12,}/gi, tag: "[REDACTED_AUTH]" },
   { re: /\bGWAR-[A-Z0-9-]{10,}/g, tag: "[REDACTED_KEY]" },
 ];
 
@@ -54,7 +85,9 @@ export function redact(text) {
   return out;
 }
 export function looksSensitive(text) {
-  const s = String(text ?? "");
+  // Ignore values already replaced by redact() so a redacted field is not
+  // re-detected as sensitive (the marker itself must not look like a secret).
+  const s = String(text ?? "").replace(/\[REDACTED[^\]]*\]/gi, "").replace(/\*{3,}/g, "");
   return REDACTORS.some(({ re }) => { re.lastIndex = 0; return re.test(s); });
 }
 
@@ -63,7 +96,28 @@ const pool = new pg.Pool({ ...config.db, max: 5, idleTimeoutMillis: 30000 });
 
 export async function withDb(fn) {
   const client = await pool.connect();
-  try { return await fn(client); } finally { client.release(); }
+  try {
+    await assertDatabaseIdentity(client);
+    return await fn(client);
+  } finally { client.release(); }
+}
+// Real transaction helper: BEGIN/COMMIT/ROLLBACK on one client. Use this when
+// multiple statements must succeed or fail together (advisory locks, task state
+// + completion event, pattern + evidence).
+export async function withTx(fn) {
+  const client = await pool.connect();
+  try {
+    await assertDatabaseIdentity(client);
+    await client.query("BEGIN");
+    try {
+      const out = await fn(client);
+      await client.query("COMMIT");
+      return out;
+    } catch (e) {
+      try { await client.query("ROLLBACK"); } catch { /* preserve original error */ }
+      throw e;
+    }
+  } finally { client.release(); }
 }
 export async function dbQuery(text, params = []) {
   return withDb((c) => c.query(text, params));
@@ -102,14 +156,14 @@ export function vectorLiteral(vec) {
 // --- Memory operations ----------------------------------------------------
 const FIELDS = "id, layer, project_id, title, content, category, tags, source_session, source_kind, confidence, importance, verified, created_at, updated_at, valid_until, version, metadata, lifecycle, quality_score, useful_count, provenance, global_eligible, quality_explanation";
 
-export async function saveMemory(input) {
+export async function saveMemory(input, _client) {
   const content = redact(input.content);
   if (looksSensitive(content)) throw new Error("refused: content still contains credential-like data after redaction");
   const vec = input.noEmbed ? null : await embed(`${input.title}\n${content}`);
-  const r = await dbQuery(
+  const run = (c) => c.query(
     `INSERT INTO memory (layer, project_id, title, content, category, tags, source_session, source_kind,
-       confidence, importance, verified, metadata, embedding, provenance)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::vector,$14)
+       confidence, importance, verified, metadata, embedding, provenance, valid_until)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::vector,$14,$15)
      RETURNING ${FIELDS}`,
     [
       input.layer, input.project_id || "_global", input.title, content,
@@ -117,16 +171,22 @@ export async function saveMemory(input) {
       input.source_kind || "observed", input.confidence ?? 0.5, input.importance ?? 0.5,
       input.verified ?? false, input.metadata || {}, vec ? vectorLiteral(vec) : null,
       ["production","test_fixture","unknown"].includes(input.provenance) ? input.provenance : "unknown",
+      input.valid_until || null,
     ],
-  );
-  return r.rows[0];
+  ).then((r) => r.rows[0]);
+  return _client && typeof _client.query === "function" ? run(_client) : withDb(run);
 }
 
-export async function updateMemory(id, patch, reason = "update") {
-  return withDb(async (c) => {
+export async function updateMemory(id, patch, reason = "update", _client) {
+  const run = async (c) => {
     const cur = await c.query(`SELECT ${FIELDS}, embedding FROM memory WHERE id=$1`, [id]);
     if (!cur.rowCount) return null;
     const old = cur.rows[0];
+    // Verification is only allowed through transitionLifecycle with independent
+    // non-AI evidence; a generic update can never raise the verified flag.
+    if (patch.verified === true && old.verified !== true) {
+      throw new Error("refused: verified=true requires an authorized lifecycle transition with evidence");
+    }
     const next = {
       title: patch.title ?? old.title,
       content: redact(patch.content ?? old.content),
@@ -156,7 +216,8 @@ export async function updateMemory(id, patch, reason = "update") {
     await c.query(`INSERT INTO audit_log (action, resource, detail) VALUES ('memory.update',$1,$2)`,
       [id, { reason }]);
     return r.rows[0];
-  });
+  };
+  return _client && typeof _client.query === "function" ? run(_client) : withDb(run);
 }
 
 export async function getMemory(id) {

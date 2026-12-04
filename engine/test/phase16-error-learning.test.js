@@ -52,18 +52,24 @@ test("1. tool-output failure is linked to a verified fix from the same snapshot"
   assert.ok(row.verification_result && String(row.verification_result).includes("1 passed"));
 });
 
-// ---- 2. tool output becomes retrievable knowledge --------------------------
-test("2. tool output is saved as technical_knowledge under the correct project", async () => {
+// ---- 2. tool output stays traceable but never becomes ordinary knowledge ----
+test("2. tool output is retained only as a session artifact in its own project", async () => {
   const { sid, seq, tag } = scenario(uniq());
   const project = `p16-project-${uniq()}`;
   await runTurnEnd({ session_id: sid, project_id: project,
     transcript: transcript.transcriptText(sid), min_sequence: seq });
 
   const { rows } = await core.dbQuery(
-    `SELECT id, project_id, category FROM memory
-      WHERE source_session=$1 AND category='technical_knowledge' ORDER BY created_at`, [sid]);
-  assert.ok(rows.length >= 1, "at least one tool-output memory must be saved");
-  assert.ok(rows.some((m) => m.project_id === project), "memory must stay in its own project");
+    `SELECT id, project_id, category, layer, verified FROM memory
+      WHERE source_session=$1 ORDER BY created_at`, [sid]);
+  const knowledge = rows.filter((m) => m.category === "technical_knowledge" && m.layer === "knowledge");
+  assert.equal(knowledge.length, 0, "tool output must not become ordinary knowledge");
+  const artifacts = rows.filter((m) => m.category === "tool_output_artifact");
+  for (const a of artifacts) {
+    assert.equal(a.layer, "session");
+    assert.equal(a.verified, false);
+    assert.equal(a.project_id, project, "artifact must stay in its own project");
+  }
   const results = await core.searchMemory({ query: `add helper ${tag}`, project_id: project, limit: 5 });
   assert.ok(Array.isArray(results));
 });

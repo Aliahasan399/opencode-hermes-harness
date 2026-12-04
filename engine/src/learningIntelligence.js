@@ -441,44 +441,51 @@ export async function detectPatterns(input = {}) {
       ? `${distinctSessions} distinct session(s) with explicit verification evidence`
       : `${distinctSessions} session(s), no verified outcome evidence yet`;
 
-    const up = (await core.dbQuery(
-      `INSERT INTO pattern (kind, pattern_key, description, occurrences, sessions, projects,
-          evidence, confidence, verified, suggested_improvement, status, distinct_sessions,
-          verification_reason, language)
-       VALUES ($1,$2,$3,$4,$5::text[],$6::text[],$7::jsonb,$8,$9,$10,$11,$12,$13,$14)
-       ON CONFLICT (kind, pattern_key) DO UPDATE SET
-         description = CASE WHEN pattern.verified AND NOT EXCLUDED.verified THEN pattern.description ELSE EXCLUDED.description END,
-         occurrences = EXCLUDED.occurrences,
-         sessions = EXCLUDED.sessions,
-         projects = EXCLUDED.projects,
-         distinct_sessions = EXCLUDED.distinct_sessions,
-         status = CASE WHEN pattern.status='superseded' THEN 'superseded' ELSE EXCLUDED.status END,
-         verification_reason = EXCLUDED.verification_reason,
-         confidence = EXCLUDED.confidence,
-         verified = CASE WHEN pattern.status='superseded' THEN pattern.verified ELSE EXCLUDED.verified END,
-         last_observed = now(), updated_at = now()
-       RETURNING id, kind, pattern_key, description, occurrences, sessions, projects,
-                 confidence, verified, status, distinct_sessions`,
-      [kind, key, description, occurrences, sessions, projects, JSON.stringify(mergedEvidence),
-        conf.confidence, Boolean(existing?.verified || groupVerified),
-        "Review as an evidence-backed pattern before reuse.", status, distinctSessions,
-        reason, "unknown"],
-    )).rows[0];
+    // Pattern upsert and its evidence rows must be transactionally consistent:
+    // if any evidence insert fails, the pattern update is rolled back too.
+    const up = await core.withTx(async (c) => {
+      const row = (await c.query(
+        `INSERT INTO pattern (kind, pattern_key, description, occurrences, sessions, projects,
+            evidence, confidence, verified, suggested_improvement, status, distinct_sessions,
+            verification_reason, language)
+         VALUES ($1,$2,$3,$4,$5::text[],$6::text[],$7::jsonb,$8,$9,$10,$11,$12,$13,$14)
+         ON CONFLICT (kind, pattern_key) DO UPDATE SET
+           description = CASE WHEN pattern.verified AND NOT EXCLUDED.verified THEN pattern.description ELSE EXCLUDED.description END,
+           occurrences = EXCLUDED.occurrences,
+           sessions = EXCLUDED.sessions,
+           projects = EXCLUDED.projects,
+           evidence = EXCLUDED.evidence,
+           distinct_sessions = EXCLUDED.distinct_sessions,
+           status = CASE WHEN pattern.status='superseded' THEN 'superseded' ELSE EXCLUDED.status END,
+           verification_reason = EXCLUDED.verification_reason,
+           confidence = EXCLUDED.confidence,
+           verified = CASE WHEN pattern.status='superseded' THEN pattern.verified ELSE EXCLUDED.verified END,
+           last_observed = now(), updated_at = now()
+         RETURNING id, kind, pattern_key, description, occurrences, sessions, projects, evidence,
+                   confidence, verified, status, distinct_sessions`,
+        [kind, key, description, occurrences, sessions, projects, JSON.stringify(mergedEvidence),
+          conf.confidence, Boolean(existing?.verified || groupVerified),
+          "Review as an evidence-backed pattern before reuse.", status, distinctSessions,
+          reason, "unknown"],
+      )).rows[0];
 
-    // Idempotent, bounded evidence rows. Never insert an identical triple twice.
-    const patternId = up.id;
-    for (const r of records) {
-      if (evidenceInserts >= MAX_EVIDENCE_INSERTS) break;
-      if (!r.session_id) continue;
-      const excerpt = String(r.problem || r.approach || sig).slice(0, 400);
-      await core.dbQuery(
-        `INSERT INTO pattern_evidence (pattern_id, session_id, project_id, excerpt)
-         SELECT $1,$2,$3,$4 WHERE NOT EXISTS (
-           SELECT 1 FROM pattern_evidence WHERE pattern_id=$1 AND session_id=$2 AND excerpt=$4)`,
-        [patternId, r.session_id, project_id, excerpt],
-      );
-      evidenceInserts++;
-    }
+      // Idempotent, bounded evidence rows. Never insert an identical triple twice.
+      let inserted = 0;
+      for (const r of records) {
+        if (inserted >= MAX_EVIDENCE_INSERTS) break;
+        if (!r.session_id) continue;
+        const excerpt = String(r.problem || r.approach || sig).slice(0, 400);
+        await c.query(
+          `INSERT INTO pattern_evidence (pattern_id, session_id, project_id, excerpt)
+           SELECT $1,$2,$3,$4 WHERE NOT EXISTS (
+             SELECT 1 FROM pattern_evidence WHERE pattern_id=$1 AND session_id=$2 AND excerpt=$4)`,
+          [row.id, r.session_id, project_id, excerpt],
+        );
+        inserted++;
+      }
+      evidenceInserts += inserted;
+      return row;
+    });
 
     patterns.push(up);
     if (patterns.length >= n) break;

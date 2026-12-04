@@ -13,7 +13,7 @@
 // The live constraint on memory_usefulness_observations.signal currently is:
 //   CHECK (signal IN ('used','not_used','helpful','unhelpful','unknown','observed_usage'))
 // It does NOT permit 'error_not_recurred'. Apply the additive migration already
-// present at E:\OpenCodeData\memory\init\010-usefulness-signal.sql, i.e.:
+// present at init/010-usefulness-signal.sql, i.e.:
 //
 //   ALTER TABLE memory_usefulness_observations
 //     DROP CONSTRAINT IF EXISTS memory_usefulness_observations_signal_check;

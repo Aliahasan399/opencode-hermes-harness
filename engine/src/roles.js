@@ -1,11 +1,9 @@
 // Role-aware, multilingual extraction from original OpenCode session records.
 // All SQLite access is read-only. Original files are never modified.
-import { execFileSync } from "node:child_process";
+import { DatabaseSync } from "node:sqlite";
 import path from "node:path";
 import os from "node:os";
 import * as core from "./core.js";
-
-const SQLITE = process.env.SQLITE3 || "C:\\msys64\\ucrt64\\bin\\sqlite3.exe";
 
 const BENGALI = {
   preference: / always | never | prefer | must | should | চাই | চান | অবশ্যই | কখনো | পছন্দ | সবসময় | কখনই | করবেন | করতে | ব্যবহার/i,
@@ -15,9 +13,32 @@ const BENGALI = {
   decision: / decided | chose | went with | agreed | সিদ্ধান্ত | বেছে | নির্বাচন/i,
 };
 
+// Temporary/session-limited intent. Bare "temporary" is deliberately not a trigger:
+// it must describe an instruction or preference, not merely mention temp files.
+const TEMPORARY = {
+  explicit: /\b(?:this\s+is\s+(?:only\s+)?temporary|temporary\s+(?:project\s+)?(?:preference|instruction|note|setting)|session[-\s]only|only\s+(?:for|in)\s+this\s+(?:session|task|turn|conversation)|for\s+this\s+(?:session|task|turn|conversation)\s+only|temporarily|for\s+(?:the\s+)?next\s+(?:\d+|a|few)\s+(?:day|days|week|weeks)|until\s+(?:friday|monday|tuesday|wednesday|thursday|saturday|sunday))\b/i,
+  intent: /\b(?:prefer|preference|want|use|keep|avoid|always|never|must|should|include|exclude|remember|apply|enable|disable)\b/i,
+};
+const DAY_MS = 86400000;
+
+// Returns an epoch-ms expiry for explicit numeric durations, the documented
+// 7-day default for temporary language, or null for persistent statements.
+export function extractExpiry(text, now = Date.now()) {
+  const s = String(text || "").toLowerCase();
+  const m = s.match(/\b(?:for|in)\s+(?:the\s+next\s+)?(\d{1,3})\s+(day|days|week|weeks)\b/);
+  if (m) {
+    const n = Number(m[1]);
+    const mult = /week/.test(m[2]) ? 7 : 1;
+    if (n > 0 && n <= 365) return now + n * mult * DAY_MS;
+  }
+  if (TEMPORARY.explicit.test(s)) return now + 7 * DAY_MS;
+  return null;
+}
+
 export function classifyText(text, role) {
   const t = ` ${String(text || "").replace(/\s+/g, " ").toLowerCase()} `;
   if (role === "USER") {
+    if (TEMPORARY.explicit.test(t) && (TEMPORARY.intent.test(t) || /\bthis\s+is\s+(?:only\s+)?temporary\b/.test(t))) return "temporary_observation";
     if (BENGALI.correction.test(t)) return "user_correction";
     if (BENGALI.preference.test(t)) return "user_preference";
     if (BENGALI.failure.test(t)) return "repeated_failure";
@@ -42,30 +63,78 @@ export function languageOf(text) {
   return "en";
 }
 
-function sqliteRows(db, sql) {
-  const out = execFileSync(SQLITE, ["-readonly", "-json", db, sql], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 });
-  return out.trim() ? JSON.parse(out) : [];
+function sqliteRows(db, sql, params = []) {
+  const connection = new DatabaseSync(db, { readOnly: true });
+  try { return connection.prepare(sql).all(...params); }
+  finally { connection.close(); }
+}
+
+const MESSAGE_FIELDS = `id, type, seq,
+  CASE WHEN json_valid(data) THEN CASE WHEN json_type(data,'$.text')='text'
+    THEN substr(json_extract(data,'$.text'),1,8000) END END AS direct,
+  CASE WHEN json_valid(data) THEN substr(json_extract(data,'$.content'),1,65536) END AS content,
+  CASE WHEN json_valid(data) THEN json_extract(data,'$.time.created') END AS created`;
+
+function boundedLimit(value, fallback = 80) {
+  return Number.isFinite(Number(value)) ? Math.max(1, Math.min(Math.trunc(Number(value)), 300)) : fallback;
+}
+
+function assistantMessageText(db, sessionId, row) {
+  let text = "";
+  try {
+    const content = JSON.parse(row.content || "[]");
+    text = (Array.isArray(content) ? content : []).filter((c) => c?.type === "text" && typeof c.text === "string")
+      .map((c) => c.text).join("\n").slice(0, 8000);
+  } catch { /* fall back to text parts */ }
+  if (text.trim()) return text;
+  try {
+    const parts = sqliteRows(db, `SELECT
+      CASE WHEN json_valid(data) THEN CASE WHEN json_type(data,'$.text')='text'
+        THEN substr(json_extract(data,'$.text'),1,8000) END END AS text,
+      CASE WHEN json_valid(data) THEN json_extract(data,'$.type') END AS embedded_type
+      FROM session_part WHERE session_id=? AND message_id=? AND type='text'
+      ORDER BY ordinal LIMIT 64`, [String(sessionId), row.id]);
+    return parts.filter((p) => typeof p.text === "string" && (!p.embedded_type || p.embedded_type === "text"))
+      .map((p) => p.text).join("\n").slice(0, 8000);
+  } catch { return ""; }
+}
+
+// Only completed messages can be reconciled; streaming text must not claim its identity early.
+export function readAssistantMessages(db, sessionId, { message_id, limit = 80 } = {}) {
+  if (!sessionId) return [];
+  try {
+    const sid = String(sessionId);
+    const rows = sqliteRows(db, `SELECT ${MESSAGE_FIELDS} FROM session_message
+      WHERE session_id=? AND type='assistant'
+        AND CASE WHEN json_valid(data) THEN json_extract(data,'$.time.completed') END IS NOT NULL
+        AND ${message_id ? "id=?" : "seq > COALESCE((SELECT max(seq) FROM session_message WHERE session_id=? AND type='user'),-1)"}
+      ORDER BY seq LIMIT ?`, [sid, message_id ? String(message_id) : sid, boundedLimit(limit)]);
+    const out = [];
+    let remaining = 64000;
+    for (const row of rows) {
+      const text = assistantMessageText(db, sid, row).slice(0, remaining);
+      if (!text.trim()) continue;
+      out.push({ message_id: row.id, seq: row.seq, text });
+      remaining -= text.length;
+      if (remaining <= 0) break;
+    }
+    return out;
+  } catch { return []; }
 }
 
 // Extract role-labelled lines from the ORIGINAL db (read-only).
 export function extractSession(db, sessionId, limit = 80) {
-  const sid = String(sessionId).replace(/'/g, "''");
-  const rows = sqliteRows(db, `
-    SELECT type, seq, json_extract(data,'$.text') AS direct, json_extract(data,'$.content') AS content,
-           json_extract(data,'$.time.created') AS created
-    FROM session_message WHERE session_id='${sid}'
-    ORDER BY seq LIMIT ${Math.min(limit, 300)};`);
+  let rows;
+  try {
+    rows = sqliteRows(db, `SELECT ${MESSAGE_FIELDS} FROM session_message WHERE session_id=?
+      ORDER BY seq LIMIT ?`, [String(sessionId), boundedLimit(limit)]);
+  } catch { return []; }
   const out = [];
   for (const r of rows) {
     let text = "";
     if (r.type === "user" && typeof r.direct === "string") text = r.direct;
-    else if (r.type === "assistant" && r.content) {
-      try {
-        const arr = JSON.parse(r.content);
-        text = (Array.isArray(arr) ? arr : []).filter((c) => c?.type === "text" && typeof c.text === "string")
-          .map((c) => c.text).join(" ");
-      } catch { /* skip malformed */ }
-    } else continue;
+    else if (r.type === "assistant") text = assistantMessageText(db, sessionId, r);
+    else continue;
     text = String(text).replace(/\s+/g, " ").trim().slice(0, 1000);
     if (text.length < 8) continue;
     const role = r.type === "user" ? "USER" : "ASSISTANT";

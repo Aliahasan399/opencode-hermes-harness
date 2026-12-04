@@ -214,7 +214,7 @@ test("7. repeated claimTask is idempotent via duplicate detection", async () => 
 
 // ---- 8. parallel bound -----------------------------------------------------
 test("8. claimTask enforces the per-plan parallel bound", async () => {
-  const { coord: c } = await load();
+  const { coord: c, core: db } = await load();
   const { project_id, plan_id, idMap } = await seedPlan(
     Array.from({ length: 5 }, (_, i) => ({ key: `t${i}` })),
   );
@@ -231,9 +231,15 @@ test("8. claimTask enforces the per-plan parallel bound", async () => {
   assert.equal(over.reason, "parallel bound reached");
   assert.equal(over.max, 4);
 
+  const vid0 = (await db.dbQuery(
+    `INSERT INTO workflow_verification (run_id, task_key, project_id, checks, verified, claims, evidence_refs)
+     VALUES ($1,$2,$3,$4::jsonb,true,'[]'::jsonb,'[]'::jsonb) RETURNING id`,
+    [`run-${randomUUID()}`, `${plan_id}:t0`, project_id, JSON.stringify([{ name: "postcondition", pass: true }])],
+  )).rows[0].id;
   await c.completeTask({
     plan_id, task_id: idMap.get("t0"), agent: "general", project_id,
     result: { ok: true },
+    evidence_refs: [{ type: "workflow_verification", id: vid0 }],
   });
   const after = await c.claimTask({
     plan_id, task_id: idMap.get("t4"), agent: "general", project_id,
@@ -259,9 +265,15 @@ test("9. completeTask finalizes the task and reports newly unblocked tasks", asy
     plan_id, task_id: idMap.get("dep"), agent: "general", project_id,
   });
   assert.equal(claim.ok, true);
+  const vid = (await db.dbQuery(
+    `INSERT INTO workflow_verification (run_id, task_key, project_id, checks, verified, claims, evidence_refs)
+     VALUES ($1,$4,$2,$3::jsonb,true,'[]'::jsonb,'[]'::jsonb) RETURNING id`,
+    [`run-${randomUUID()}`, project_id, JSON.stringify([{ name: "postcondition", pass: true }]), `${plan_id}:dep`],
+  )).rows[0].id;
   const done = await c.completeTask({
     plan_id, task_id: idMap.get("dep"), agent: "general", project_id,
     result: { accepted: true, summary: "done" },
+    evidence_refs: [{ type: "workflow_verification", id: vid }],
   });
   assert.equal(done.ok, true, done.reason);
   assert.deepEqual(new Set(done.unblocked), new Set([idMap.get("c1"), idMap.get("c2")]));
@@ -363,7 +375,7 @@ test("12. retryFailed is limit-bounded and scoped to one plan", async () => {
 
 // ---- 13. ready tasks + execution status views -----------------------------
 test("13. getReadyTasks and executionStatus are bounded and project-scoped", async () => {
-  const { coord: c } = await load();
+  const { coord: c, core: db } = await load();
   const { project_id, plan_id, idMap } = await seedPlan([
     { key: "dep" },
     { key: "child", deps: ["dep"] },
@@ -373,8 +385,14 @@ test("13. getReadyTasks and executionStatus are bounded and project-scoped", asy
   assert.deepEqual(ready.tasks.map((t) => t.id), [idMap.get("dep")]);
 
   await c.claimTask({ plan_id, task_id: idMap.get("dep"), agent: "general", project_id });
+  const vid = (await db.dbQuery(
+    `INSERT INTO workflow_verification (run_id, task_key, project_id, checks, verified, claims, evidence_refs)
+     VALUES ($1,$2,$3,$4::jsonb,true,'[]'::jsonb,'[]'::jsonb) RETURNING id`,
+    [`run-${randomUUID()}`, `${plan_id}:dep`, project_id, JSON.stringify([{ name: "postcondition", pass: true }])],
+  )).rows[0].id;
   await c.completeTask({
     plan_id, task_id: idMap.get("dep"), agent: "general", project_id, result: { accepted: true },
+    evidence_refs: [{ type: "workflow_verification", id: vid }],
   });
   ready = await c.getReadyTasks({ plan_id, project_id });
   assert.deepEqual(ready.tasks.map((t) => t.id), [idMap.get("child")]);

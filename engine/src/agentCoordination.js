@@ -13,6 +13,7 @@
 //   - Every read is project-scoped and bounded.
 
 import * as core from "./core.js";
+import * as taskCompletion from "./taskCompletion.js";
 
 const MAX_ATTEMPTS = 3;
 const DEFAULT_PARALLEL = 4;
@@ -227,7 +228,8 @@ async function newlyUnblocked(c, plan_id, project_id, completedTaskId) {
   return out;
 }
 
-/** Mark a running execution done, complete its task, and report newly-ready tasks. */
+/** Mark a running execution done, complete its task through the canonical gate,
+ *  and report newly-ready tasks. Completion requires trusted evidence. */
 export async function completeTask(options = {}) {
   const bad = requireScope(options);
   if (bad) return { ok: false, unblocked: [], reason: bad };
@@ -238,31 +240,38 @@ export async function completeTask(options = {}) {
   const result = normalizeResult(options.result);
   if (!hasContent(result)) return { ok: false, unblocked: [], reason: "non-empty result is required" };
 
-  return core.withDb(async (c) => {
-    const ex = (await c.query(
-      `SELECT id, agent FROM agent_execution
-       WHERE plan_id=$1 AND task_id=$2 AND project_id=$3 AND status='running'
-       ORDER BY id DESC LIMIT 1`,
-      [plan_id, task_id, project_id],
-    )).rows[0];
-    if (!ex) return { ok: false, unblocked: [], reason: "no running execution for task" };
-    if (agent && ex.agent !== agent) return { ok: false, unblocked: [], reason: "agent does not own execution" };
+  const evidenceRefs = Array.isArray(options.evidence_refs) ? options.evidence_refs.slice(0, 20) : [];
 
-    await c.query(
-      "UPDATE agent_execution SET status='done', result=$2::jsonb, finished_at=now() WHERE id=$1",
-      [ex.id, JSON.stringify(result)],
-    );
-    await c.query(
-      `UPDATE dev_task SET status='completed', result_ref=$1::jsonb,
-         assigned_agent=$2, updated_at=now()
-       WHERE id=$3 AND project_id=$4 AND plan_id=$5`,
-      [JSON.stringify(result), ex.agent, task_id, project_id, plan_id],
-    );
-    const unblocked = await newlyUnblocked(c, plan_id, project_id, task_id);
-    await auditInTransaction(c, "agent.execution.complete", project_id,
-      { plan_id, task_id, agent: ex.agent, execution_id: Number(ex.id), unblocked });
-    return { ok: true, execution_id: Number(ex.id), unblocked };
+  const ex = (await core.dbQuery(
+    `SELECT id, agent FROM agent_execution
+      WHERE plan_id=$1 AND task_id=$2 AND project_id=$3 AND status='running'
+      ORDER BY id DESC LIMIT 1`,
+    [plan_id, task_id, project_id],
+  )).rows[0];
+  if (!ex) return { ok: false, unblocked: [], reason: "no running execution for task" };
+  if (agent && ex.agent !== agent) return { ok: false, unblocked: [], reason: "agent does not own execution" };
+
+  // The canonical gate (developmentGoal.setTaskStatus) and the durable
+  // task_completion_event are committed together inside taskCompletion.
+  const completion = await taskCompletion.completeTask({
+    project_id, task_id, plan_id, session_id: options.session_id || null,
+    status: "completed", evidence_refs: evidenceRefs,
+    idempotency_key: options.idempotency_key, actor: options.actor || "system",
+    execution_id: Number(ex.id), result,
   });
+  if (!completion.ok) {
+    return { ok: false, unblocked: [], reason: completion.reason || "completion_rejected",
+      detail: completion.detail || null };
+  }
+
+  const unblocked = await core.withDb((c) => newlyUnblocked(c, plan_id, project_id, task_id));
+  try {
+    await core.audit("agent.execution.complete", project_id,
+      { plan_id, task_id, agent: ex.agent, execution_id: Number(ex.id), unblocked,
+        event_id: completion.event_id, duplicate: !!completion.duplicate });
+  } catch { /* best effort */ }
+  return { ok: true, execution_id: Number(ex.id), unblocked,
+    event_id: completion.event_id, duplicate: !!completion.duplicate };
 }
 
 // --- Fail / retry ----------------------------------------------------------

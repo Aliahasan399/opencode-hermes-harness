@@ -29,8 +29,11 @@ if (!session_id) {
         sequence: seq,
         min_sequence: seq,
       });
-      console.log(JSON.stringify({ ok: result.ok, duplicate: !!result.duplicate,
-        incomplete: !!result.incomplete, session_id, sequence: seq }));
+      console.log(JSON.stringify({ ok: result.ok && !result.partial, partial: !!result.partial,
+        status: result.status || (result.ok ? "done" : "failed"),
+        required_failures: result.required_failures || [],
+        duplicate: !!result.duplicate, incomplete: !!result.incomplete,
+        session_id, sequence: seq }));
     }
   } catch (e) {
     console.log(JSON.stringify({ ok: false, session_id, error: String(e?.message || e).slice(0, 300) }));

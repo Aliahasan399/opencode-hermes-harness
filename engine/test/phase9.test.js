@@ -120,14 +120,14 @@ test("historical originals preserved: sqlite read-only counts and digest stable"
   const q1 = "SELECT count(*) FROM session_message; SELECT count(*) FROM session_v2;";
   const q2 = "SELECT seq||'|'||coalesce(json_extract(data,'$.text'),'') FROM session_message ORDER BY seq LIMIT 500;";
   const digest = () => {
-    const rows = execFileSync(SQLITE, ["-readonly", DB, q2], { encoding: "utf8" });
+    const rows = execFileSync(SQLITE, ["-readonly", DB, q2], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
     return crypto.createHash("sha256").update(rows).digest("hex");
   };
-  const before = execFileSync(SQLITE, ["-readonly", DB, q1], { encoding: "utf8" });
+  const before = execFileSync(SQLITE, ["-readonly", DB, q1], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   const digestBefore = digest();
   const s = (() => { try { return roles.extractSession(DB, "ses_e0c5dc96affea9FVdcLqAbXq8K", 10); } catch { return []; } })();
   assert.ok(Array.isArray(s));
-  const after = execFileSync(SQLITE, ["-readonly", DB, q1], { encoding: "utf8" });
+  const after = execFileSync(SQLITE, ["-readonly", DB, q1], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   assert.equal(after, before);
   assert.equal(digest(), digestBefore);
 });

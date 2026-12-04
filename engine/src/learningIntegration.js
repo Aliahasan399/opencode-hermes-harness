@@ -144,6 +144,17 @@ function evidenceArray(value) {
   return Array.isArray(value) ? value : [];
 }
 
+// Pattern rows may be shared across projects. Only expose evidence entries that
+// are explicitly associated with the requested project (or carry no project
+// attribution at all, which is treated as legacy non-project-specific data).
+function evidenceForProject(value, project_id) {
+  return evidenceArray(value).filter((entry) => {
+    if (!entry || typeof entry !== "object") return true;
+    const p = entry.project ?? entry.project_id ?? null;
+    return p === null || p === project_id;
+  });
+}
+
 // Dedupe identical strings, preserve object history entries, stable order, bounded.
 function mergeEvidence(lists) {
   const out = [];
@@ -719,10 +730,11 @@ export async function explainLearning({ project_id, learning_id, pattern_id } = 
     for (const entry of evidenceArray(learningQuality?.evidence_sources)) addSupport(entry);
     for (const entry of evidenceArray(patternQuality?.evidence_sources)) addSupport(entry);
     if (pattern) {
+      for (const entry of evidenceForProject(pattern.evidence, pid)) addSupport(entry);
       try {
         const pe = await core.dbQuery(
-          "SELECT excerpt FROM pattern_evidence WHERE pattern_id=$1 ORDER BY created_at DESC LIMIT 10",
-          [pattern.id],
+          "SELECT excerpt FROM pattern_evidence WHERE pattern_id=$1 AND project_id=$2 ORDER BY created_at DESC LIMIT 10",
+          [pattern.id, pid],
         );
         for (const row of pe.rows) addSupport(row.excerpt);
       } catch { /* optional evidence */ }
@@ -730,7 +742,8 @@ export async function explainLearning({ project_id, learning_id, pattern_id } = 
 
     const contradictions = [];
     for (const row of [learning, pattern].filter(Boolean)) {
-      for (const entry of evidenceArray(row.evidence)) {
+      const entries = row === pattern ? evidenceForProject(row.evidence, pid) : evidenceArray(row.evidence);
+      for (const entry of entries) {
         const reason = markerReason(entry);
         if (reason && contradictions.length < MAX_LABELS) {
           contradictions.push({ id: row.id, reason });

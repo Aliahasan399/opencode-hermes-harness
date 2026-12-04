@@ -327,7 +327,7 @@ export async function recordTask({
 }
 
 /** Update task status. Completion requires explicit verification evidence. */
-export async function setTaskStatus({ id, project_id, task_key, status, evidence = [], actor = "system" } = {}) {
+export async function setTaskStatus({ id, project_id, task_key, status, evidence = [], actor = "system", _client } = {}) {
   if (!nonEmptyString(project_id)) return { ok: false, changed: false, reason: "project_id is required" };
   if (!nonEmptyString(id) && !nonEmptyString(task_key)) {
     return { ok: false, changed: false, reason: "id or task_key is required" };
@@ -338,7 +338,7 @@ export async function setTaskStatus({ id, project_id, task_key, status, evidence
     return { ok: false, changed: false, reason: "insufficient_evidence" };
   }
 
-  return core.withDb(async (c) => {
+  const run = async (c) => {
     const byId = nonEmptyString(id);
     const key = byId ? String(id).slice(0, 512) : String(task_key).slice(0, 256);
     const where = byId ? "id=$1 AND project_id=$2" : "task_key=$1 AND project_id=$2";
@@ -362,7 +362,8 @@ export async function setTaskStatus({ id, project_id, task_key, status, evidence
       id: row.id, status, actor: String(actor ?? "system").slice(0, 120), evidence_count: Math.min(evidence.length, 500),
     });
     return { ok: true, changed: upd.rowCount > 0 };
-  });
+  };
+  return _client && typeof _client.query === "function" ? run(_client) : core.withDb(run);
 }
 
 /** Unfinished tasks (not_started / in_progress / blocked / failed), project-scoped. */

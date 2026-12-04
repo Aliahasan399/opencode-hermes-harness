@@ -1,9 +1,11 @@
 // Sidecar CLI used by the OpenCode plugin (and handy from a terminal).
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import * as core from "./core.js";
 import { learnFromTranscript } from "./learn.js";
 import { importOpenCodeHistory } from "./importer.js";
-import { enrichSessionSummaries, rawSession, extractSession } from "./roles.js";
+import { enrichSessionSummaries, rawSession, extractSession, readAssistantMessages } from "./roles.js";
 import { analyzeQuality, patternQuality, feedback, feedbackStats } from "./patterns-v2.js";
 import { recordObservation, evaluateStrategies, observationStats } from "./strategy.js";
 import { resolveProjectId } from "./projectIdentity.js";
@@ -27,6 +29,8 @@ import * as relationshipIntel from "./relationshipIntel.js";
 import * as contextRetrieval from "./contextRetrieval.js";
 import * as knowledgeQuality from "./knowledgeQuality.js";
 import * as contextUpdate from "./contextUpdate.js";
+import * as taskCompletion from "./taskCompletion.js";
+import * as learningReport from "./learningReport.js";
 
 function parse(argv) {
   const out = { _: [] };
@@ -60,6 +64,10 @@ try {
   } else if (cmd === "transcript-read") {
     const sid = args.session || "unknown";
     console.log(JSON.stringify({ lines: transcriptText(sid), sequence: lastSequence(sid) }));
+  } else if (cmd === "assistant-text") {
+    const db = process.env.HARNESS_OPENCODE_DB || path.join(os.homedir(), ".local", "share", "opencode", "opencode.db");
+    console.log(JSON.stringify({ messages: readAssistantMessages(db, args.session,
+      { message_id: args.message, limit: Number(args.limit || 80) }) }));
   } else if (cmd === "automate") {
     const durable = !!args.durable;
     const fromStdin = !!args.stdin;
@@ -87,6 +95,30 @@ try {
     console.log(JSON.stringify(await recoverIfDue({})));
   } else if (cmd === "automation-recover-events") {
     console.log(JSON.stringify(await recoverEvents({ limit: Number(args.limit || 30) })));
+  } else if (cmd === "task-complete") {
+    let refs = [];
+    try { refs = args["evidence-refs"] ? JSON.parse(String(args["evidence-refs"])) : []; }
+    catch { refs = []; }
+    const r = await taskCompletion.completeTask({
+      project_id: args.project, task_id: args.task, task_key: args["task-key"],
+      session_id: args.session, plan_id: args.plan, goal_id: args.goal,
+      status: args.status || "completed", evidence_refs: refs,
+      idempotency_key: args["idempotency-key"], actor: args.actor || "cli",
+    });
+    console.log(JSON.stringify(r));
+  } else if (cmd === "learning-report") {
+    const r = await learningReport.getLearningReport({
+      project_id: args.project, task_id: args.task, report_id: args.report,
+    });
+    if (args.json) console.log(JSON.stringify(r));
+    else if (r.ok) console.log(learningReport.renderLearningReportMarkdown(r.report));
+    else console.log(JSON.stringify(r));
+  } else if (cmd === "learning-summary") {
+    const r = await learningReport.getNextPromptLearningSummary({ project_id: args.project });
+    console.log(JSON.stringify(r));
+  } else if (cmd === "learning-summary-ack") {
+    const r = await learningReport.markSummaryInjected({ project_id: args.project, report_id: args.report });
+    console.log(JSON.stringify(r));
   } else if (cmd === "learn") {
     const transcript = args["transcript-file"] ? fs.readFileSync(args["transcript-file"], "utf8") : (args.transcript || "");
     const r = await learnFromTranscript({

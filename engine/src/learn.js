@@ -3,9 +3,37 @@
 // Original imported summaries are never overwritten; derived text goes to summary_roles.
 import crypto from "node:crypto";
 import * as core from "./core.js";
-import { classifyText, languageOf } from "./roles.js";
+import { classifyText, extractExpiry, languageOf } from "./roles.js";
+
+// Transcript tool output is retained for traceability but is never treated as
+// user knowledge. Only clearly non-generated tool observations are kept as
+// session artifacts; memory JSON, audit/report envelopes and status summaries
+// are excluded from learning entirely.
+const ARTIFACT_SIGNATURES = [
+  /"status"\s*:\s*"(?:fulfilled|rejected)"/i,
+  /"tool"\s*:\s*"/i,
+  /"memory"\s*:\s*\{/i,
+  /"(?:id|memory_id|subject_id|source_id)"\s*:\s*"/i,
+  /"(?:source_session|source_kind|lifecycle|provenance|quality_score|verified|valid_until)"\s*:\s*/i,
+  /\bmemory\s+[0-9a-f]{8}-[0-9a-f]{4}-/i,
+  /"summary"\s*:\s*\{/i,
+  /"pipeline"\s*:\s*\{/i,
+  /"ok"\s*:\s*(?:true|false)/i,
+  /\b(?:final report|executive summary|verification results|status report|audit report)\b/i,
+  /\b\d[\d,]*\s+tests?,?\s+\d+\s+(?:pass|fail|skipped)\b/i,
+  /^\s*[\[{]/,
+];
+const TOOL_OBSERVATION = /\b(?:built|completed|failed|exited|compiled|installed|started|stopped|ran|wrote|created|updated|deleted)\b/i;
+
+function classifyToolText(text) {
+  const t = String(text || "");
+  if (ARTIFACT_SIGNATURES.some((re) => re.test(t))) return null;
+  if (!TOOL_OBSERVATION.test(t)) return null;
+  return "tool_output_artifact";
+}
 
 const LAYER_FOR = {
+  tool_output_artifact: "session",
   user_preference: "user", user_correction: "user",
   successful_solution: "knowledge", failed_approach: "knowledge", debugging_pattern: "knowledge",
   repeated_failure: "knowledge", root_cause_candidate: "knowledge",
@@ -17,10 +45,10 @@ const LAYER_FOR = {
 
 function parseLine(line) {
   // Accept both "TOOL: text" (durable reader) and the plugin's in-memory
-  // "TOOL shell: text" form so tool output is classified as technical_knowledge.
-  const m = String(line).trim().match(/^(USER|ASSISTANT|TOOL)(?:\s+[^:]{1,80})?:\s*(.*)$/s);
-  if (m) return { role: m[1], text: m[2].trim() };
-  return { role: "UNKNOWN", text: String(line).trim() };
+  // "TOOL shell: text" form, preserving the tool name for source labelling.
+  const m = String(line).trim().match(/^(USER|ASSISTANT|TOOL)(?:\s+([^:]{1,80}))?:\s*(.*)$/s);
+  if (m) return { role: m[1], tool: (m[2] || "").trim() || null, text: m[3].trim() };
+  return { role: "UNKNOWN", tool: null, text: String(line).trim() };
 }
 
 export async function learnFromTranscript({ session_id, project_id, directory, transcript, save = true, force = false }) {
@@ -40,20 +68,31 @@ export async function learnFromTranscript({ session_id, project_id, directory, t
 
   const candidates = [];
   for (const line of lines) {
-    const { role, text } = parseLine(line);
+    const { role, tool, text } = parseLine(line);
     let kind = null;
-    if (role === "TOOL") kind = "technical_knowledge"; // observed tool output, never verified
+    if (role === "TOOL") kind = classifyToolText(text);
     else if (role === "USER" || role === "ASSISTANT" || role === "UNKNOWN") kind = classifyText(text, role);
     if (!kind) continue;
-    // Assistant reasoning and tool output are candidates only; never proof of success.
+    // All candidates remain unverified; TOOL output is a session trace artifact,
+    // never ordinary user knowledge or a source of global eligibility.
+    const temporary = kind === "temporary_observation";
+    const metadata = {};
+    if (role === "TOOL") {
+      metadata.origin = "tool_output";
+      if (tool) metadata.tool = String(tool).slice(0, 80);
+    }
+    if (temporary) metadata.temporary = true;
     candidates.push({
-      layer: LAYER_FOR[kind] || "knowledge",
+      layer: LAYER_FOR[kind] || "session",
       project_id: pid,
       title: `${kind}: ${text.slice(0, 70)}`,
       content: text,
       category: kind,
       source_session: session_id,
       source_kind: "observed",
+      provenance: "unknown",
+      metadata,
+      valid_until: temporary ? new Date(extractExpiry(text)).toISOString() : undefined,
       confidence: 0.45,
       importance: kind === "user_preference" || kind === "user_correction" ? 0.85 : 0.6,
       verified: false,
@@ -65,8 +104,12 @@ export async function learnFromTranscript({ session_id, project_id, directory, t
   const saved = [];
   if (save) {
     for (const c of candidates) {
-      const dup = await core.findDuplicate(c.title, c.content, c.project_id);
-      if (dup) continue;
+      // Trace artifacts must not deduplicate against (or be deduplicated by)
+      // genuine user knowledge; they are intentionally non-authoritative.
+      if (c.category !== "tool_output_artifact") {
+        const dup = await core.findDuplicate(c.title, c.content, c.project_id);
+        if (dup) continue;
+      }
       const m = await core.saveMemory(c);
       saved.push(m);
     }

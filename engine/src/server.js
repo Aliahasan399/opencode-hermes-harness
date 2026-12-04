@@ -255,6 +255,7 @@ s.tool("memory_get_relationships", { memory_id: z.string().uuid() }, wrap(async 
 })));
 s.tool("memory_lifecycle", {
   memory_id: z.string().uuid(), target: z.enum(["HYPOTHESIS","SUPPORTED","VERIFIED","OUTDATED","DISPUTED","REJECTED","ARCHIVED"]),
+  project_id: z.string().optional(),
   evidence: z.array(z.object({ source: z.string(), detail: z.string().optional() })).default([]),
   note: z.string().default(""),
 }, wrap(async (a) => intel.transitionLifecycle(a.memory_id, a.target, a)));
@@ -827,6 +828,29 @@ s.tool("learning_pipeline_status", {
 }, wrap(async (a) => (await import("./learningPipeline.js")).learningPipelineStatus(a)));
 s.tool("learning_pipeline_retry", { limit: z.number().int().min(1).max(100).default(20) },
   wrap(async (a) => (await import("./learningPipeline.js")).retryLearningPipeline(a)));
+
+// Phase B — evidence-gated task completion. The server resolves trusted
+// evidence references; model claims and bare result text are never accepted.
+s.tool("task_complete", {
+  project_id: z.string().min(1), task_id: z.string().min(1), task_key: z.string().optional(),
+  session_id: z.string().optional(), plan_id: z.string().optional(), goal_id: z.string().optional(),
+  status: z.enum(["completed", "failed", "abandoned", "cancelled", "in_progress"]).default("completed"),
+  evidence_refs: z.array(z.record(z.any())).default([]),
+  idempotency_key: z.string().optional(), actor: z.string().default("mcp"),
+}, wrap(async (a) => (await import("./taskCompletion.js")).completeTask(a)));
+
+// Phase E — read-only task learning report retrieval.
+s.tool("learning_report", {
+  project_id: z.string().min(1), task_id: z.string().optional(), report_id: z.string().optional(),
+  format: z.enum(["markdown", "json"]).default("markdown"),
+}, wrap(async (a) => {
+  const r = await (await import("./learningReport.js")).getLearningReport({
+    project_id: a.project_id, task_id: a.task_id, report_id: a.report_id,
+  });
+  if (!r.ok) return r;
+  return a.format === "json" ? r : { ok: true, report_id: r.report_id, status: r.status,
+    markdown: (await import("./learningReport.js")).renderLearningReportMarkdown(r.report) };
+}));
 
 // Phase 20 — memory lifecycle. Reads are inspection-only; state changes require explicit flags.
 s.tool("memory_lifecycle_status", { project_id: z.string().min(1), memory_id: z.string().uuid() },

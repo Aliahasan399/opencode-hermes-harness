@@ -1,10 +1,9 @@
 // Durable, append-only transcript persistence for real OpenCode sessions.
-// Never writes to original OpenCode session records; files live under E:\OpenCodeData\memory.
+// Never writes to original OpenCode session records; files live under the repository's logs/sessions directory.
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { MEMORY_ROOT, audit } from "./core.js";
-import { redact } from "./llm-provider.js";
+import { MEMORY_ROOT, audit, redact } from "./core.js";
 
 const DIR = path.join(MEMORY_ROOT, "logs", "sessions");
 fs.mkdirSync(DIR, { recursive: true, mode: 0o700 });
@@ -51,7 +50,7 @@ function fileFor(session_id) {
   return path.join(DIR, `${safe}.jsonl`);
 }
 
-export function appendLine({ session_id, role, text, kind, language, tool } = {}) {
+export function appendLine({ session_id, role, text, kind, language, tool, source_message_id, dedupe_assistant = false } = {}) {
   if (!session_id) throw new Error("session_id required");
   const clean = redact(String(text ?? "")).trim();
   if (clean.length < 4) return { ok: false, skipped: "empty" };
@@ -60,13 +59,24 @@ export function appendLine({ session_id, role, text, kind, language, tool } = {}
   // overlapping appends cannot allocate the same seq. Existing readers are
   // unaffected: each line is still one atomic appendFileSync write.
   return withAppendLock(session_id, () => {
+    const existing = readLines(session_id);
+    let sourceId = role === "ASSISTANT" && typeof source_message_id === "string" ? source_message_id.slice(0, 512) : null;
+    if (role === "ASSISTANT" && !sourceId && dedupe_assistant) {
+      const turn = existing.filter((l) => l.role === "USER").at(-1)?.seq || 0;
+      sourceId = `turn-${turn}-${crypto.createHash("sha256").update(clean.slice(0, 8000)).digest("hex")}`;
+    }
+    if (sourceId) {
+      const prior = existing.find((l) => l.session_id === session_id && l.role === "ASSISTANT" && l.source_message_id === sourceId);
+      if (prior) return { ok: true, duplicate: true, seq: prior.seq, file };
+    }
     const cached = seqCache.get(session_id);
-    const onDisk = fs.existsSync(file) ? lastSequence(session_id) : 0;
+    const onDisk = existing.length ? Math.max(...existing.map((l) => l.seq || 0)) : 0;
     const seq = Math.max(cached ?? 0, onDisk) + 1;
     const rec = {
       seq, session_id, role: role || "UNKNOWN", text: clean.slice(0, 8000),
       kind: kind || null, language: language || null, tool: tool || null,
       ts: new Date().toISOString(),
+      ...(sourceId ? { source_message_id: sourceId } : {}),
     };
     fs.appendFileSync(file, JSON.stringify(rec) + "\n", { mode: 0o600 });
     seqCache.set(session_id, seq);
