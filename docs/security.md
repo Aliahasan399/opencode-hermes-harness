@@ -29,6 +29,8 @@ Six trust boundaries were examined:
 | Unrestricted shell/process execution | Only `llm-provider.js` and `opencodeRunAdapter.js` spawn, both fixed-argument and without a shell; no new spawn sites. | Mitigated |
 | Invalid MCP/CLI inputs | Zod schemas on all tools; bounded limits; fail-closed module validation. | Mitigated |
 | Model confidence treated as verification | Phase 21/24/27 gates require explicit verification markers; confidence is capped when unverified. | Mitigated |
+| Password-assignment / env-var secret leakage | `core.redact` covers `PASSWORD`/`DB_PASSWORD`/`API_KEY`/`ACCESS_TOKEN`/JSON credential fields and standalone `Bearer`; residual sensitive content is refused before persistence. | Mitigated |
+| Post-task learning corruption (Phase A–F) | Evidence-gated completion, atomic task/event and memory/ledger writes, owner/lease protection, project predicates, backups, and validation before skill writes. | Mitigated (tested scope) |
 | Unauthorized self-modification | No source writes in the new module; calibration is advisory-only with protected targets; safety environment values are unchanged. | Mitigated |
 
 Thirteen adversarial tests in Phase 28 exercised these controls. **No confirmed exploitable vulnerability was found** in the inspected boundaries. This is a statement about the tested scope, not a guarantee for all deployments.

@@ -6,7 +6,7 @@ Tests use Node's built-in test runner. `engine/package.json` defines:
 "test": "node --test test/*.test.js"
 ```
 
-There are 90 test files in `engine/test/`. Do **not** run the full suite directly against the production database.
+There are 107 test files in `engine/test/`. Do **not** run the full suite directly against the production database.
 
 ## Golden rule: isolated database
 
@@ -17,8 +17,10 @@ Always override to the isolated database and serialize:
 ```powershell
 cd <repo>/engine
 $env:MEMORY_DB_NAME='opencode_memory_test'
+$env:HARNESS_EXPECT_DB='opencode_memory_test'
 node --test --test-concurrency=1 test/*.test.js
 Remove-Item Env:MEMORY_DB_NAME
+Remove-Item Env:HARNESS_EXPECT_DB
 ```
 
 Why serialized: parallel runs race on shared `harness_state` / live-DB fixtures. Why isolated: consolidation/pattern tests (`phases678.test.js`) scan all memories; against a 10k+ row production database the serialized suite did not finish within ~45 minutes, while the isolated database is both faster and non-contaminating.
@@ -66,5 +68,5 @@ node src/cli.js ops-health
 
 - Passing tests do **not** prove runtime correctness; wiring audits are presence-only.
 - Four inherited anomalies remain documented and must not be reported as passes.
-- Real OpenCode agent execution was not demonstrated in Phase 28; tests exercise control paths, not fresh dispatch.
+- Phase F verified the central memory-learning workflow in genuine isolated OpenCode sessions; immediate host messaging was not observed and real multi-agent dispatch remains unverified. Unit/integration tests exercise control paths, not full L5 behavior.
 - No compatibility claim beyond the tested local Windows scope (`docs/compatibility.md`).

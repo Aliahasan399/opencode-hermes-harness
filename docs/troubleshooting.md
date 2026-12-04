@@ -13,6 +13,8 @@ node src/cli.js pipeline-audit               # wiring presence audit
 node src/cli.js pipeline-map                 # dependency map
 node src/cli.js pipeline-processing --limit 20
 node src/cli.js pipeline-gaps
+node src/cli.js learning-report --project <id> --task <task-id>
+node src/cli.js learning-summary --project <id>
 ```
 
 Equivalent MCP tools: `memory_status`, `ops_health({ project_id?, limit? })`, `pipeline_wiring_audit`, `pipeline_dependency_map`, `pipeline_processing_audit({ limit? })`, `pipeline_gap_report`.
@@ -112,4 +114,4 @@ When the full suite is slow or unstable, run it against the isolated database in
 - Verify `OPTIMIZATION_LEVEL=1` and `HARNESS_SEMANTIC_LLM=0` are unchanged.
 - Take a backup before any migration; never restore over production (`docs/database.md`).
 - If you suspect a security issue, follow `SECURITY.md` (reporting process) rather than posting details publicly.
-- Report evidence at its true tier: presence-only wiring checks are not runtime verification, and real OpenCode agent execution is not demonstrated in the Phase 28 evidence.
+- Report evidence at its true tier: presence-only wiring checks are not runtime verification. Phase F verified the central memory-learning workflow in genuine isolated OpenCode sessions; immediate host messaging was not observed and real multi-agent dispatch remains unverified.

@@ -2,15 +2,15 @@
 
 This document describes how to install the OpenCode Harness next to an existing coding agent. It covers the installer's modes, its safety contract, what it writes, and how the database is set up.
 
-> **Read first:** Conditionally ready with documented limitations for the tested local deployment scope. Real Harness-dispatched OpenCode agent execution was not demonstrated in Phase 28. See [README.md](README.md#readiness--stated-plainly).
+> **Read first:** Conditionally ready with documented limitations for the tested local deployment scope. Phases A–F added the evidence-gated post-task learning cycle; Phase F verified the central workflow in genuine isolated OpenCode v2.4.4 sessions. Immediate host messaging was not observed, and real Harness-dispatched multi-agent execution was not demonstrated in Phase 28. See [README.md](README.md#readiness--stated-plainly).
 
 ## 1. Prerequisites
 
 Install and verify these before running the bootstrap:
 
 - **Node.js** — v26.5.0 was used during validation. The engine is an ESM package (`opencode-memory-engine` v0.1.0).
-- **Docker + Docker Compose** — for PostgreSQL 17 + `pgvector` + `pg_trgm` and optional local Ollama embeddings. `docker-compose.yml` binds services to loopback ports derived from environment variables.
-- **OpenCode** — v2.4.1 was the tested host. The V2 plugin hooks and MCP registration are OpenCode-specific; generic MCP clients work as tool clients but do not inherit the host's autonomous capabilities.
+- **PostgreSQL 17** with `pgvector` and `pg_trgm` — native/local or an existing compatible database. **Docker + Docker Compose is optional**; `docker-compose.yml` is provided as an alternative, not a requirement.
+- **OpenCode** — v2.4.4 was the tested host. The V2 plugin hooks and MCP registration are OpenCode-specific; generic MCP clients work as tool clients but do not inherit the host's autonomous capabilities.
 - **A project directory** to install into. The installer writes configuration and reports there.
 
 No dependency installation or Git operation is performed by the installer.
@@ -56,7 +56,7 @@ Setup is **non-destructive by design**:
 ## 5. Bootstrap procedure
 
 ```powershell
-cd E:\OpenCodeData\memory
+cd <repo>
 
 # 1. Validate prerequisites (read-only)
 node installer/bootstrap/install.mjs --target <project-dir> --validate
@@ -90,7 +90,7 @@ The installer discovers OpenCode config candidates (project `opencode.json`/`ope
 
 The database is **not** shipped as a development dump. A clean install uses the migration chain in `init/`:
 
-- `init/001-init.sql` is the base; migrations through `init/026-phase28-hardening.sql` are additive.
+- `init/001-init.sql` is the base; migrations through `init/030-phaseE-learning-report.sql` are additive.
 - `docker-compose.yml` mounts `./init` into the database container's init directory, so a fresh volume applies them on first start.
 - `pgvector` provides vector search; `pg_trgm` supports trigram similarity; the engine also uses PostgreSQL full-text search.
 
@@ -101,14 +101,16 @@ Environment variable **names** used by the runtime include `MEMORY_DB_HOST`, `ME
 ## 7. Verification after install
 
 ```powershell
-cd E:\OpenCodeData\memory\engine
+cd <repo>\engine
 npm test
 node src/cli.js status
 node src/cli.js ops-health
+node src/cli.js learning-report --project <project-dir> --task <task-id>
+node src/cli.js learning-summary --project <project-dir>
 ```
 
 In OpenCode, check that the MCP server is connected (`opencode mcp list` reports `opencode-memory`) and call `memory_status` (expect `pgvector: true`). After engine or plugin changes, run `/reload` in OpenCode to refresh the tool catalog.
 
 ## 8. Publication status
 
-The repository at `E:\OpenCodeData\memory` is **not a Git repository**. No repository URL, owner decision, license, or publication authorization has been provided. Git initialization, commits, and publication are blocked pending those decisions. Do not silently choose a license or push code.
+The repository is published at `https://github.com/Aliahasan399/opencode-hermes-harness` (public, default branch `main`) under the **Apache-2.0** license. The working tree contains pre-existing owner modifications and untracked files; publication preparation must preserve them and must not stage, commit, tag, or push without explicit owner approval. See `logs/system-verification/github-publication-preparation-report.md` for the proposed file inventory and exclusions.

@@ -31,13 +31,13 @@ docker compose -f <repo>/docker-compose.yml --project-directory <repo> up -d
 docker compose -f <repo>/docker-compose.yml --project-directory <repo> ps
 ```
 
-## Fresh-install migration path (001 → 026)
+## Fresh-install migration path (001 → 030)
 
-On a fresh PostgreSQL data volume, the official entrypoint executes every `*.sql` file under `/docker-entrypoint-initdb.d` in lexicographic order. The repository's `init/` directory is mounted there read-only, so a clean install applies migrations **001 through 026** automatically, in order. There is no shipped data dump and no manual seed step.
+On a fresh PostgreSQL data volume, the official entrypoint executes every `*.sql` file under `/docker-entrypoint-initdb.d` in lexicographic order. The repository's `init/` directory is mounted there read-only, so a clean install applies migrations **001 through 030** automatically, in order. There is no shipped data dump and no manual seed step. Docker is optional; a native/local PostgreSQL or an existing compatible database can be used by applying the same migrations in order.
 
 - `init/001-init.sql` is the base: creates the two extensions and the core tables (`memory`, `memory_history`, `session_index`, `import_state`, `audit_log`) plus full-text, GIN and HNSW indexes.
 - Every later migration is **additive** — `CREATE TABLE IF NOT EXISTS`, `CREATE INDEX IF NOT EXISTS`, `ADD COLUMN IF NOT EXISTS`, `CREATE OR REPLACE FUNCTION`, or constraint additions. No existing row, table, constraint, or index is removed or rewritten.
-- `init/026-phase28-hardening.sql` is the latest: eight additive, reversible `project_id` indexes (`p28_agent_execution_project_idx`, `p28_agent_review_project_idx`, `p28_workflow_verification_project_idx`, `p28_workflow_dispatch_project_idx`, `p28_learning_runs_project_idx`, `p28_memory_retrieval_events_project_idx`, `p28_optimization_recommendations_project_idx`, `p28_learning_activity_project_idx`). Rollback is `DROP INDEX IF EXISTS p28_*`.
+- `init/030-phaseE-learning-report.sql` is the latest: additive `learning_report` registry with project/task and delivery indexes. Migrations `027`–`030` add `task_completion_event`, `learning_change`, `skill_change`, and `learning_report`. Rollback is `DROP TABLE IF EXISTS <table>` for the new tables only.
 - Migration 014 (`lifecycle-restore`) is a `CREATE OR REPLACE FUNCTION` only; migrations 010, 012, 016 alter constraints/columns additively; none are destructive.
 
 Because everything is `IF NOT EXISTS`, re-applying a migration is safe and idempotent. **Never perform a destructive reset** (no `DROP DATABASE`, `DROP SCHEMA`, or `TRUNCATE` against a real database). The system has **no migration-tracking table** — applied state is inferred from table/index presence. This is a documented residual risk, not a reason to force re-application.
@@ -62,6 +62,7 @@ Table names below are taken directly from `init/*.sql` (001–026). This is a ca
 | Code intelligence | `code_index_state`, `code_source_file`, `code_symbol`, `code_relationship`, `code_test_map`, `code_analysis` | 023 |
 | Project management | `pm_milestone`, `pm_progress_snapshot`, `pm_dependency`, `pm_blocker`, `pm_drift_finding`, `pm_continuity_snapshot`, `pm_ownership` | 024 |
 | Adaptive intelligence | `ai_outcome_evaluation`, `ai_recommendation_evaluation`, `ai_prediction_evaluation`, `ai_decomposition_evaluation`, `ai_calibration_proposal` | 025 |
+| Post-task learning (Phase B–E) | `task_completion_event`, `learning_change`, `skill_change`, `learning_report` | 027–030 |
 
 A fresh install produces 89 public tables (verified in the Phase 28 final report).
 

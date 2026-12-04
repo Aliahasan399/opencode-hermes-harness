@@ -49,4 +49,4 @@ Use `installer/bootstrap/`. It plans first, requires confirmation, supports `--d
 
 ## Is the repository published?
 
-No. The repository at `E:\OpenCodeData\memory` is not a Git repository, and no license, owner, repository URL, or publication authorization has been decided. Git initialization, commits, and publication are blocked pending those decisions. Source visibility is not reuse permission.
+No. The repository is published at `https://github.com/Aliahasan399/opencode-hermes-harness` under the Apache-2.0 license. Publication preparation must preserve pre-existing owner changes and must not stage, commit, tag, or push without explicit owner approval. Source visibility is not reuse permission beyond the license.

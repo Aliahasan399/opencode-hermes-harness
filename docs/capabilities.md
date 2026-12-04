@@ -2,6 +2,24 @@
 
 Each capability is implemented by real modules in `engine/src/`, exposed through both the CLI (`engine/src/cli.js`) and the MCP server (`engine/src/server.js`). All names below were verified against those two files. Capabilities compose; none replaces the host agent's execution role.
 
+### Original capability names
+
+| Original name | Section |
+|---|---|
+| **Advanced Memory Intelligence** | 1. Persistent Project Memory |
+| **Self-Improving Learning** | 2. Continuous Session Understanding and Learning + Phase A–F post-task learning |
+| **Autonomous Coding Optimization** | 3. Controlled Multi-Agent Engineering + Phases 18–28 |
+
+### Phase A–F post-task learning (additive to capability 2)
+
+**Modules (verified):** `learningEngine.js`, `learningPipeline.js`, `learningExperience.js`, `learningIntelligence.js`, `learningIntegration.js`, `taskCompletion.js`, `memoryBridge.js`, `skillEvolution.js`, `learningReport.js`.
+
+**CLI (verified):** `task-complete`, `learning-report`, `learning-summary`, `learning-summary-ack`.
+
+**MCP (verified):** `task_complete`, `learning_report`.
+
+**Guarantees:** evidence-gated completion; automatic project memory creation at confidence ≥ 0.85 with `verified=false`; project-scope skill evolution with backups/atomic writes/rollback; JSON + Markdown reports; next-prompt summary delivery. Phase F verified the central path in genuine isolated OpenCode sessions; immediate host messaging was not observed.
+
 ## 1. Persistent Project Memory
 
 Remember verified decisions, project conventions, relationships, and context across sessions — scoped to a project, ranked by quality, and never injected wholesale.

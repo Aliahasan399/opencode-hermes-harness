@@ -2,24 +2,27 @@
 
 A first working session with the OpenCode Harness. All CLI commands below exist in `engine/src/cli.js`; all MCP tool names exist in `engine/src/server.js`. Work from the repository root unless stated otherwise.
 
-> Conditionally ready with documented limitations for the tested local deployment scope. Real Harness-dispatched OpenCode agent execution was not demonstrated in Phase 28. Approval-gated simulation and control paths were tested; fresh agent execution was not.
+> Conditionally ready with documented limitations. Phases A–F added the evidence-gated post-task learning cycle; Phase F verified the central workflow in genuine isolated OpenCode v2.4.4 sessions. Immediate host messaging was not observed; real Harness-dispatched multi-agent execution was not demonstrated.
 
 ## 0. Check prerequisites
 
 ```powershell
 node --version
+# Docker is optional; use it only if you want the bundled PostgreSQL/Ollama services.
 docker --version
 docker compose version
 ```
 
-Use the installer from [INSTALL.md](INSTALL.md) first: validate, preview with `--dry-run`, then apply. Bring up the database and check health:
+Use the installer from [INSTALL.md](INSTALL.md) first: validate, preview with `--dry-run`, then apply. If you use Docker, bring up the database and check health (adjust `<repo>` to your checkout):
 
 ```powershell
-docker compose -f E:\OpenCodeData\memory\docker-compose.yml --project-directory E:\OpenCodeData\memory up -d
-docker compose -f E:\OpenCodeData\memory\docker-compose.yml --project-directory E:\OpenCodeData\memory ps
-cd E:\OpenCodeData\memory\engine
+docker compose -f <repo>/docker-compose.yml --project-directory <repo> up -d
+docker compose -f <repo>/docker-compose.yml --project-directory <repo> ps
+cd <repo>/engine
 node src/cli.js status
 ```
+
+If you use a native/local PostgreSQL or an existing compatible database, skip Docker and configure `MEMORY_DB_*` in `.env`; then run `node src/cli.js status`.
 
 `status` returns engine health including database and `pgvector` state.
 
@@ -36,12 +39,12 @@ Other documented modes: `--mode full|all|memory-only|memory+learning|agents|diag
 
 ## 2. Database setup
 
-A fresh Docker volume applies migrations `init/001`–`init/026` automatically. Fill `.env` from `.env.example` with local values (names only in the example; never commit real values). Some defaults in source are Windows-specific paths — override them with `HARNESS_OPENCODE_DB`, `SQLITE3`, and `HARNESS_OPENCODE_BIN` as needed.
+A fresh Docker volume applies migrations `init/001`–`init/030` automatically. Fill `.env` from `.env.example` with local values (names only in the example; never commit real values). Some defaults in source are Windows-specific paths — override them with `HARNESS_OPENCODE_DB`, `SQLITE3`, and `HARNESS_OPENCODE_BIN` as needed.
 
 Optional read-only history import (does not modify OpenCode's own database):
 
 ```powershell
-cd E:\OpenCodeData\memory\engine
+cd <repo>\engine
 node src/cli.js import --limit 50
 ```
 
@@ -65,7 +68,7 @@ Be honest about the manual steps this does not perform for you:
 Verify integration:
 
 ```powershell
-cd E:\OpenCodeData\memory\engine
+cd <repo>\engine
 npm test
 node src/cli.js status
 node src/cli.js ops-health
@@ -109,6 +112,17 @@ node src/cli.js learning-advice --project <project-dir> --prompt "How did we fix
 ```
 
 Assistant claims are never treated as verified; only tool evidence can promote a fix toward verified.
+
+### Read the post-task learning report
+
+After a completed task, inspect the task-scoped report and the next-prompt summary:
+
+```powershell
+node src/cli.js learning-report --project <project-dir> --task <task-id>
+node src/cli.js learning-summary --project <project-dir>
+```
+
+Reports distinguish created/updated/skipped/pending/failed memory and skill changes; proposals are never shown as applied.
 
 ### Prepare a multi-agent plan
 
@@ -154,4 +168,9 @@ node src/cli.js ops-health --project <project-dir>
 - [Getting started](docs/getting-started.md) — concepts and terminology.
 - [Capabilities](docs/capabilities.md) — module-to-command mapping.
 - [Architecture](docs/architecture.md) — how the layers compose.
+- [Continuous learning](docs/continuous-learning.md) — Phase 21 + Phase A–F.
+- [Compatibility](docs/compatibility.md) — tested versions/platforms.
+- [Security](docs/security.md) — redaction and approval controls.
+- [Troubleshooting](docs/troubleshooting.md) — diagnostics.
+- [Testing](docs/development/testing.md) — isolated test-DB policy.
 - [FAQ](docs/faq.md) — limitations and common questions.

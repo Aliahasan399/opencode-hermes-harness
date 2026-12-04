@@ -9,19 +9,26 @@ The format follows Keep a Changelog conventions. The version below comes from `e
 
 ## [Unreleased]
 
-### Added (preparation only)
+### Added — Phase A–F post-task learning cycle
 
-- Public-release governance and documentation templates: `CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`,
-  `SECURITY.md`, this changelog, and GitHub issue/PR templates.
-- `LICENSE.decision.md` recording the pending owner decision on licensing. **No license has been
-  chosen; no `LICENSE` file has been created.** Publication remains blocked until that decision is
-  made.
+- **Phase A — learning safety and integrity.** Strict `analyzeOutcome()` consumption, transactional pattern/evidence writes, concurrency-safe feedback dedup, owner/lease protection, project-isolation fixes, and password-assignment redaction.
+- **Phase B — evidence-gated task completion.** `developmentGoal.setTaskStatus` is the canonical completion gate; `agentCoordination.completeTask` routes through it; `task_complete` CLI/MCP; durable `task_completion_event`; atomic task/event persistence; idempotency and multi-task support.
+- **Phase C — automatic memory evolution.** Task-scoped learning bridge with confidence ≥ 0.85 creation, low-risk updates, duplicate/conflict handling, approval gates, and durable `learning_change` records.
+- **Phase D1 — skill discovery and classification.** Read-only discovery of project/user/compatibility/configured skills, deterministic `memory` / `existing_skill` / `new_skill` / `neither` classification, and read-only validation.
+- **Phase D2 — skill evolution.** Project-scope skill creation/improvement with verified backups, atomic writes, installed-file validation, rollback, and durable `skill_change` records. User/global writes remain approval-gated.
+- **Phase E — learning reports and delivery.** JSON + Markdown task reports, durable `learning_report` registry, CLI/MCP retrieval, next-prompt summary injection with ack, and feature-detected immediate messaging.
+- **Phase F — real-session L5 verification.** Genuine isolated OpenCode v2.4.4 sessions observed task completion, memory learning, report generation, next-prompt summary injection, and live MCP retrieval. Immediate host messaging was not observed; a live cross-project session was not run.
+- Database migrations `027`–`030` (additive only): task completion, learning change, skill change, and learning report ledgers.
+- Public-release preparation documentation and sanitized verification summary under `logs/public-release/`.
 
 ### Changed
 
-- `.gitignore` extended to exclude internal state and generated artifacts (checkpoints, reports,
-  Python caches, editor/OS metadata, SQL error logs, engine-local dependencies) while preserving all
-  existing rules. Only sanitized material is intended for publication.
+- `.gitignore` extended to exclude internal state and generated artifacts while preserving all existing rules. Only sanitized material is intended for publication.
+- README/INSTALL/QUICKSTART updated for OpenCode v2.4.4, migrations `001`–`030`, optional Docker, and the Phase A–F capability map.
+
+### License
+
+- The repository is licensed under **Apache-2.0** (`LICENSE`). Source visibility is not reuse permission; the license grants the reuse terms.
 
 ## [0.1.0 (pre-release preparation)]
 
@@ -104,5 +111,4 @@ competing engine replaced an existing one, and `LEVEL 1` (`OPTIMIZATION_LEVEL=1`
 - There is no migration-tracking table; applied state is inferred from schema presence.
 - Generic MCP clients can call tools but do not inherit OpenCode's autonomous capabilities. Host
   adapters and local port/DB settings are deployment-specific and need adaptation.
-- No license has been selected. Source visibility is not permission to reuse; see
-  `LICENSE.decision.md` before publication.
+- The repository is licensed under Apache-2.0; see `LICENSE`. Source visibility is not permission to reuse beyond the license terms.

@@ -34,7 +34,7 @@ The recommended selection is all three. Each capability degrades independently; 
 1. **Install and verify.** Follow [INSTALL.md](../INSTALL.md), then:
 
    ```powershell
-   cd E:\OpenCodeData\memory\engine
+   cd <repo>\engine
    npm test
    node src/cli.js status
    node src/cli.js ops-health

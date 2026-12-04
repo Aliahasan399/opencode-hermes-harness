@@ -4,7 +4,7 @@ Schema changes are **strictly additive and reversible**. This rule is enforced i
 
 ## Naming and ordering
 
-- Migrations live in `engine/init/` and are named `NNN-description.sql`, from `001-init.sql` to `026-phase28-hardening.sql`.
+- Migrations live in `engine/init/` and are named `NNN-description.sql`, from `001-init.sql` to `030-phaseE-learning-report.sql`.
 - On a fresh volume, `init/` is mounted read-only into `/docker-entrypoint-initdb.d` and executed in lexicographic order. A clean install requires no data dump (`docs/database.md`).
 - `001-init.sql` creates extensions and base tables. Later migrations add tables, columns, indexes, constraints, or functions.
 
